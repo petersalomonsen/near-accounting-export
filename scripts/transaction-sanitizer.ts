@@ -107,17 +107,6 @@ export function sanitizeTransaction(tx: any): any {
 }
 
 /**
- * Sanitize an array of transactions
- */
-export function sanitizeTransactions(transactions: any[]): any[] {
-    if (!Array.isArray(transactions)) {
-        return transactions;
-    }
-
-    return transactions.map(sanitizeTransaction);
-}
-
-/**
  * Check if a transaction has been sanitized (contains BINARY_DATA marker)
  */
 export function hasBinaryDataMarker(tx: any): boolean {
@@ -127,48 +116,6 @@ export function hasBinaryDataMarker(tx: any): boolean {
 
     const txStr = JSON.stringify(tx);
     return txStr.includes(BINARY_DATA_MARKER);
-}
-
-/**
- * Get statistics about sanitization in a transaction entry
- */
-export function getSanitizationStats(tx: any): {
-    totalActions: number;
-    sanitizedActions: number;
-    totalArgsSize: number;
-    savedBytes: number;
-} {
-    const stats = {
-        totalActions: 0,
-        sanitizedActions: 0,
-        totalArgsSize: 0,
-        savedBytes: 0
-    };
-
-    if (!tx || typeof tx !== 'object' || !Array.isArray(tx.actions)) {
-        return stats;
-    }
-
-    for (const action of tx.actions) {
-        if (action && action.FunctionCall && action.FunctionCall.args) {
-            stats.totalActions++;
-            const argsSize = typeof action.FunctionCall.args === 'string'
-                ? action.FunctionCall.args.length
-                : 0;
-            stats.totalArgsSize += argsSize;
-
-            if (action.FunctionCall.args === BINARY_DATA_MARKER) {
-                stats.sanitizedActions++;
-                // Estimate saved bytes (marker is much smaller than original)
-                stats.savedBytes += MAX_ARGS_SIZE;
-            } else if (argsSize > MAX_ARGS_SIZE) {
-                // Large JSON args that were kept
-                stats.totalArgsSize += argsSize;
-            }
-        }
-    }
-
-    return stats;
 }
 
 export { BINARY_DATA_MARKER, MAX_ARGS_SIZE };

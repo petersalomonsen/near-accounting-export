@@ -40,10 +40,6 @@ import {
     isNearBlocksAvailable
 } from './nearblocks-api.js';
 import {
-    getAllIntentsTransactionBlocks,
-    isIntentsExplorerAvailable
-} from './intents-explorer-api.js';
-import {
     getAllPikespeakTransactionBlocks,
     isPikespeakAvailable
 } from './pikespeak-api.js';
@@ -52,34 +48,12 @@ import {
     isFastNearTxAvailable
 } from './fastnear-tx-api.js';
 import { getContractType } from './contract-type.js';
-import {
-    detectGaps,
-    detectGapsV2,
-    type Gap,
-    type GapAnalysis,
-    type GapAnalysisV2,
-    type TokenGap
-} from './gap-detection.js';
 import type { BalanceSnapshot, BalanceChanges, TransactionInfo, TransferDetail, BalanceChangeRecord } from './balance-tracker.js';
 import { createBalanceChangeRecords, detectTokenGaps } from './balance-tracker.js';
 import type { TransactionBlock } from './nearblocks-api.js';
-import type { IntentsTransactionBlock } from './intents-explorer-api.js';
 import type { PikespeakTransactionBlock } from './pikespeak-api.js';
 
 // Types
-interface VerificationError {
-    type: string;
-    token?: string;
-    expected: string;
-    actual: string;
-    message: string;
-}
-
-interface VerificationResult {
-    valid: boolean;
-    errors: VerificationError[];
-}
-
 export interface TransactionEntry {
     block: number;
     transactionBlock?: number | null;  // Block where transaction was submitted (may be null for synthetic entries or older data)
@@ -226,25 +200,11 @@ interface ParsedArgs {
     maxTransactions: number;
     startBlock: number | null;
     endBlock: number | null;
-    verify: boolean;
-    fillGapsOnly: boolean;
     enrich: boolean;
     stakingOnly: boolean;
     help: boolean;
 }
 
-interface VerificationResults {
-    valid: boolean;
-    totalTransactions: number;
-    verifiedCount: number;
-    errorCount: number;
-    errors: Array<{
-        previousBlock: number;
-        currentBlock: number;
-        errors: VerificationError[];
-    }>;
-    error?: string;
-}
 
 /**
  * Load existing accounting history from file
@@ -1932,99 +1892,6 @@ export async function repairNullTimestamps(
 }
 
 /**
- * Verify that a transaction's balance changes match the expected changes
- */
-function verifyTransactionConnectivity(
-    transaction: TransactionEntry,
-    previousTransaction: TransactionEntry | null
-): VerificationResult {
-    const result: VerificationResult = {
-        valid: true,
-        errors: []
-    };
-
-    if (!previousTransaction) {
-        return result; // First transaction, nothing to verify against
-    }
-
-    // Verify NEAR balance connectivity
-    const expectedStartNear = previousTransaction.balanceAfter?.near || '0';
-    const actualStartNear = transaction.balanceBefore?.near || '0';
-
-    if (expectedStartNear !== actualStartNear) {
-        result.valid = false;
-        result.errors.push({
-            type: 'near_balance_mismatch',
-            expected: expectedStartNear,
-            actual: actualStartNear,
-            message: `NEAR balance mismatch: expected ${expectedStartNear} but got ${actualStartNear}`
-        });
-    }
-
-    // Verify fungible token balances connectivity
-    const prevTokens = previousTransaction.balanceAfter?.fungibleTokens || {};
-    const currTokens = transaction.balanceBefore?.fungibleTokens || {};
-    const allTokens = new Set([...Object.keys(prevTokens), ...Object.keys(currTokens)]);
-
-    for (const token of allTokens) {
-        const expected = prevTokens[token] || '0';
-        const actual = currTokens[token] || '0';
-        if (expected !== actual) {
-            result.valid = false;
-            result.errors.push({
-                type: 'token_balance_mismatch',
-                token,
-                expected,
-                actual,
-                message: `Token ${token} balance mismatch: expected ${expected} but got ${actual}`
-            });
-        }
-    }
-
-    // Verify intents token balances connectivity
-    const prevIntents = previousTransaction.balanceAfter?.intentsTokens || {};
-    const currIntents = transaction.balanceBefore?.intentsTokens || {};
-    const allIntents = new Set([...Object.keys(prevIntents), ...Object.keys(currIntents)]);
-
-    for (const token of allIntents) {
-        const expected = prevIntents[token] || '0';
-        const actual = currIntents[token] || '0';
-        if (expected !== actual) {
-            result.valid = false;
-            result.errors.push({
-                type: 'intents_balance_mismatch',
-                token,
-                expected,
-                actual,
-                message: `Intents token ${token} balance mismatch: expected ${expected} but got ${actual}`
-            });
-        }
-    }
-
-    return result;
-}
-
-/**
- * Check if a transaction entry is a staking-only entry (synthetic staking reward)
- * Staking-only entries don't track NEAR/FT/intents balances and should be excluded from gap detection
- */
-export function isStakingOnlyEntry(tx: TransactionEntry): boolean {
-    // Staking-only entries have:
-    // - No transaction hashes (synthetic entry)
-    // - stakingChanged in changes
-    // - near balance of '0' (not tracked)
-    const hasNoTxHashes = !tx.transactionHashes || tx.transactionHashes.length === 0;
-    const hasStakingChanges = Boolean(tx.changes?.stakingChanged && Object.keys(tx.changes.stakingChanged).length > 0);
-    const hasNoOtherChanges = !tx.changes?.nearChanged && 
-        Object.keys(tx.changes?.tokensChanged || {}).length === 0 &&
-        Object.keys(tx.changes?.intentsChanged || {}).length === 0;
-    
-    return hasNoTxHashes && hasStakingChanges && hasNoOtherChanges;
-}
-
-// Note: detectGaps is now imported from './gap-detection.js' module
-
-/**
  * Extract FT and intents tokens from transaction transfers.
  * 
  * Scans through transfer details and extracts unique token contract IDs
@@ -2135,8 +2002,8 @@ async function enrichBalancesWithDiscoveredTokens(
  */
 interface CombinedTransactionBlock {
     blockHeight: number;
-    source: 'nearblocks' | 'intents' | 'pikespeak' | 'fastnear';
-    tokenIds?: string[];  // For intents/pikespeak transactions
+    source: 'nearblocks' | 'pikespeak' | 'fastnear';
+    tokenIds?: string[];  // For pikespeak transactions
 }
 
 /**
@@ -2214,40 +2081,6 @@ async function fetchTransactionBlocksFromAPIs(
             console.log(`    Found ${knownBlocks.length} blocks from NearBlocks`);
         } catch (error: any) {
             console.warn(`    NearBlocks API error: ${error.message}`);
-        }
-    }
-    
-    // Collect from Intents Explorer API
-    if (isIntentsExplorerAvailable()) {
-        console.log(`  Fetching from Intents Explorer API${rangeDesc}...`);
-        
-        try {
-            const maxPages = maxBlocks ? Math.ceil(maxBlocks / 25) + 10 : undefined;
-            const intentsBlocks = await getAllIntentsTransactionBlocks(accountId, {
-                afterBlock,
-                beforeBlock,
-                maxPages
-            });
-            
-            let newIntentsBlocks = 0;
-            for (const block of intentsBlocks) {
-                // Apply range filter
-                if (afterBlock !== undefined && block.blockHeight <= afterBlock) continue;
-                if (beforeBlock !== undefined && block.blockHeight >= beforeBlock) continue;
-                
-                if (!seenBlockHeights.has(block.blockHeight)) {
-                    seenBlockHeights.add(block.blockHeight);
-                    allKnownBlocks.push({
-                        blockHeight: block.blockHeight,
-                        source: 'intents',
-                        tokenIds: block.tokenIds
-                    });
-                    newIntentsBlocks++;
-                }
-            }
-            console.log(`    Found ${intentsBlocks.length} blocks from Intents Explorer (${newIntentsBlocks} new)`);
-        } catch (error: any) {
-            console.warn(`    Intents Explorer API error: ${error.message}`);
         }
     }
     
@@ -2441,366 +2274,6 @@ async function processDiscoveredBlocks(
     }
     
     return transactionsFound;
-}
-
-/**
- * Reconcile a gap where no transactions were found.
- * This happens when the gap is caused by incomplete token tracking in stored data.
- * Re-fetches balances for the transactions at gap boundaries with a complete token list.
- * Returns true if the gap was resolved by reconciliation.
- */
-async function reconcileGap(
-    accountId: string,
-    history: AccountHistory,
-    outputFile: string,
-    gap: Gap
-): Promise<boolean> {
-    console.log(`  Reconciling gap: checking if balance data is incomplete...`);
-    
-    // Get all tokens tracked across the entire history
-    const allFungibleTokens = new Set<string>();
-    const allIntentsTokens = new Set<string>();
-    
-    for (const tx of history.transactions) {
-        if (tx.balanceBefore?.fungibleTokens) {
-            Object.keys(tx.balanceBefore.fungibleTokens).forEach(t => allFungibleTokens.add(t));
-        }
-        if (tx.balanceAfter?.fungibleTokens) {
-            Object.keys(tx.balanceAfter.fungibleTokens).forEach(t => allFungibleTokens.add(t));
-        }
-        if (tx.balanceBefore?.intentsTokens) {
-            Object.keys(tx.balanceBefore.intentsTokens).forEach(t => allIntentsTokens.add(t));
-        }
-        if (tx.balanceAfter?.intentsTokens) {
-            Object.keys(tx.balanceAfter.intentsTokens).forEach(t => allIntentsTokens.add(t));
-        }
-    }
-    
-    const ftTokens = [...allFungibleTokens];
-    const intentTokens = [...allIntentsTokens];
-    
-    // Find the transactions at the gap boundaries
-    const prevTx = history.transactions.find(tx => tx.block === gap.startBlock);
-    const nextTx = history.transactions.find(tx => tx.block === gap.endBlock);
-    
-    if (!prevTx || !nextTx) {
-        console.log(`    Could not find boundary transactions`);
-        return false;
-    }
-    
-    try {
-        // Re-fetch balance at the end of prevTx (balanceAfter)
-        console.log(`    Re-fetching balance at block ${gap.startBlock}...`);
-        const newBalanceAfterPrev = await getAllBalances(accountId, gap.startBlock, ftTokens, intentTokens);
-        
-        // Re-fetch balance at the start of nextTx (balanceBefore)
-        // Note: balanceBefore is the state just before the transaction, so we use block - 1
-        console.log(`    Re-fetching balance at block ${gap.endBlock - 1}...`);
-        const newBalanceBeforeNext = await getAllBalances(accountId, gap.endBlock - 1, ftTokens, intentTokens);
-        
-        // Check if the re-fetched balances match (no actual gap)
-        const nearMatches = newBalanceAfterPrev.near === newBalanceBeforeNext.near;
-        
-        let ftMatches = true;
-        for (const token of ftTokens) {
-            const prevVal = newBalanceAfterPrev.fungibleTokens?.[token] || '0';
-            const nextVal = newBalanceBeforeNext.fungibleTokens?.[token] || '0';
-            if (prevVal !== nextVal) {
-                ftMatches = false;
-                break;
-            }
-        }
-        
-        let intentsMatches = true;
-        for (const token of intentTokens) {
-            const prevVal = newBalanceAfterPrev.intentsTokens?.[token] || '0';
-            const nextVal = newBalanceBeforeNext.intentsTokens?.[token] || '0';
-            if (prevVal !== nextVal) {
-                intentsMatches = false;
-                break;
-            }
-        }
-        
-        if (nearMatches && ftMatches && intentsMatches) {
-            // The balances actually match - update the stored data
-            console.log(`    Gap resolved: balances match after re-fetch with complete token list`);
-            
-            // Update prevTx.balanceAfter
-            prevTx.balanceAfter = newBalanceAfterPrev;
-            
-            // Update nextTx.balanceBefore  
-            nextTx.balanceBefore = newBalanceBeforeNext;
-            
-            // Save the updated history
-            history.updatedAt = new Date().toISOString();
-            saveHistory(outputFile, history);
-            
-            return true;
-        } else {
-            console.log(`    Gap is real: balances differ even with complete token list`);
-            if (!nearMatches) console.log(`      NEAR: ${newBalanceAfterPrev.near} vs ${newBalanceBeforeNext.near}`);
-            return false;
-        }
-    } catch (error: any) {
-        console.log(`    Error reconciling gap: ${error.message}`);
-        return false;
-    }
-}
-
-/**
- * Fill a single gap using binary search.
- * Returns the number of transactions found and added.
- */
-async function fillGapWithBinarySearch(
-    accountId: string,
-    history: AccountHistory,
-    outputFile: string,
-    gap: Gap,
-    maxTransactions: number
-): Promise<number> {
-    const searchStart = gap.startBlock;  // Start from the last known good block to detect changes at gap boundary
-    const searchEnd = gap.endBlock - 1;
-    
-    if (searchStart > searchEnd) {
-        return 0;
-    }
-    
-    // Extract which assets changed in this gap
-    const changedAssets = gap.verification.errors.reduce((acc, err) => {
-        if (err.type === 'near_balance_mismatch') acc.near = true;
-        if (err.type === 'token_balance_mismatch' && err.token) acc.tokens.push(err.token);
-        if (err.type === 'intents_balance_mismatch' && err.token) acc.intents.push(err.token);
-        return acc;
-    }, { near: false, tokens: [] as string[], intents: [] as string[] });
-    
-    console.log(`  Binary search: blocks ${searchStart} - ${searchEnd}`);
-    console.log(`    Assets changed: NEAR=${changedAssets.near}, FT=${changedAssets.tokens.length}, Intents=${changedAssets.intents.length}`);
-    
-    let currentStart = searchStart;
-    let currentEnd = searchEnd;
-    let totalFound = 0;
-    
-    while (currentStart <= currentEnd && totalFound < maxTransactions) {
-        if (getStopSignal()) break;
-        
-        // Clear cache periodically
-        if (totalFound % 10 === 0) {
-            clearBalanceCache();
-        }
-        
-        let balanceChange: BalanceChanges;
-        try {
-            balanceChange = await findLatestBalanceChangingBlock(
-                accountId,
-                currentStart,
-                currentEnd,
-                changedAssets.tokens.length > 0 ? changedAssets.tokens : null,
-                changedAssets.intents.length > 0 ? changedAssets.intents : null,
-                changedAssets.near
-            );
-        } catch (error: any) {
-            if (error.message.includes('rate limit') || error.message.includes('Operation cancelled')) {
-                console.log(`    Error during binary search: ${error.message}`);
-                break;
-            }
-            throw error;
-        }
-        
-        if (!balanceChange.hasChanges || !balanceChange.block) {
-            break;
-        }
-        
-        // Check for duplicate
-        const existingEntry = history.transactions.find(t => t.block === balanceChange.block);
-        if (existingEntry) {
-            currentEnd = balanceChange.block! - 1;
-            continue;
-        }
-        
-        // Find transaction details
-        const txInfo = await findBalanceChangingTransaction(accountId, balanceChange.block);
-        
-        // Extract FT and intents tokens from discovered transfers and enrich balance snapshots
-        const discoveredTokens = extractTokensFromTransfers(txInfo.transfers);
-        await enrichBalancesWithDiscoveredTokens(accountId, balanceChange.block, balanceChange, discoveredTokens);
-        
-        // Create transaction entry
-        const entry: TransactionEntry = {
-            block: balanceChange.block,
-            transactionBlock: txInfo.transactionBlock,
-            timestamp: txInfo.blockTimestamp,
-            transactionHashes: txInfo.transactionHashes,
-            transactions: txInfo.transactions,
-            transfers: txInfo.transfers,
-            balanceBefore: balanceChange.startBalance,
-            balanceAfter: balanceChange.endBalance,
-            changes: {
-                nearChanged: balanceChange.nearChanged,
-                nearDiff: balanceChange.nearDiff,
-                tokensChanged: balanceChange.tokensChanged,
-                intentsChanged: balanceChange.intentsChanged
-            }
-        };
-
-        // Enrich with staking pool balances if this is a staking deposit/withdrawal
-        await enrichWithStakingPoolBalances(accountId, entry, history.stakingPools);
-
-        history.transactions.push(entry);
-        totalFound++;
-        
-        console.log(`    Found transaction at block ${balanceChange.block}`);
-        
-        // Update metadata
-        const allBlocks = history.transactions.map(t => t.block);
-        history.metadata.firstBlock = Math.min(...allBlocks);
-        history.metadata.lastBlock = Math.max(...allBlocks);
-        history.metadata.totalTransactions = history.transactions.length;
-        
-        // Save periodically
-        if (totalFound % 5 === 0) {
-            history.updatedAt = new Date().toISOString();
-            saveHistory(outputFile, history);
-        }
-        
-        // Continue searching in remaining range
-        currentEnd = balanceChange.block - 1;
-    }
-    
-    return totalFound;
-}
-
-/**
- * Fill a single gap - first try APIs, then binary search.
- * Returns the number of transactions found and added.
- */
-async function fillGap(
-    accountId: string,
-    history: AccountHistory,
-    outputFile: string,
-    gap: Gap,
-    maxTransactions: number
-): Promise<number> {
-    console.log(`\nFilling gap: blocks ${gap.startBlock} - ${gap.endBlock}`);
-    
-    let totalFound = 0;
-    
-    // 1. First try fetching from APIs with block range constraint
-    const apiBlocks = await fetchTransactionBlocksFromAPIs(accountId, {
-        afterBlock: gap.startBlock,
-        beforeBlock: gap.endBlock,
-        maxBlocks: maxTransactions
-    });
-    
-    if (apiBlocks.length > 0) {
-        console.log(`  Found ${apiBlocks.length} potential blocks from APIs`);
-        const apiFound = await processDiscoveredBlocks(
-            accountId,
-            history,
-            outputFile,
-            apiBlocks,
-            maxTransactions - totalFound
-        );
-        totalFound += apiFound;
-        
-        if (totalFound >= maxTransactions) {
-            return totalFound;
-        }
-    }
-    
-    // 2. Re-detect if gap still exists after API processing
-    //    (The gap may have been partially or fully filled)
-    history.transactions.sort((a, b) => a.block - b.block);
-    const gapAnalysis = detectGaps(history.transactions);
-    
-    // Find the remaining gap in this range
-    const remainingGap = gapAnalysis.internalGaps.find(g => 
-        g.startBlock >= gap.startBlock && g.endBlock <= gap.endBlock
-    );
-    
-    if (!remainingGap) {
-        // Gap is fully filled
-        return totalFound;
-    }
-    
-    // 3. Binary search for remaining transactions
-    if (!getStopSignal() && totalFound < maxTransactions) {
-        console.log(`  Gap partially filled, continuing with binary search...`);
-        const binaryFound = await fillGapWithBinarySearch(
-            accountId,
-            history,
-            outputFile,
-            remainingGap,
-            maxTransactions - totalFound
-        );
-        totalFound += binaryFound;
-        
-        // 4. If binary search found nothing, try to reconcile the gap
-        //    This handles cases where the gap is due to incomplete token tracking
-        if (binaryFound === 0 && !getStopSignal()) {
-            const reconciled = await reconcileGap(accountId, history, outputFile, remainingGap);
-            if (reconciled) {
-                // Gap was resolved by reconciliation (data was incomplete, not missing transactions)
-                // Return 0 found but the gap is now closed
-                return totalFound;
-            }
-        }
-    }
-    
-    return totalFound;
-}
-
-/**
- * Fill gaps in transaction history.
- * Uses the gap-detection module to identify gaps, then fills them.
- */
-async function fillGaps(
-    history: AccountHistory,
-    outputFile: string,
-    maxTransactionsToFill: number = 50
-): Promise<number> {
-    // Sort transactions before analysis
-    history.transactions.sort((a, b) => a.block - b.block);
-    
-    // Use the module's detectGaps function
-    const gapAnalysis = detectGaps(history.transactions);
-    
-    if (gapAnalysis.isComplete) {
-        console.log('No gaps detected in transaction history');
-        return 0;
-    }
-    
-    const totalGaps = gapAnalysis.internalGaps.length + 
-        (gapAnalysis.gapToCreation ? 1 : 0) + 
-        (gapAnalysis.gapToPresent ? 1 : 0);
-    
-    console.log(`\n=== Detected ${totalGaps} gap(s) in transaction history ===`);
-    console.log(`  Internal gaps: ${gapAnalysis.internalGaps.length}`);
-    if (gapAnalysis.gapToCreation) console.log(`  Gap to creation: yes (before block ${gapAnalysis.gapToCreation.endBlock})`);
-    if (gapAnalysis.gapToPresent) console.log(`  Gap to present: yes (after block ${gapAnalysis.gapToPresent.startBlock})`);
-    
-    let totalFilled = 0;
-    
-    // 1. Fill internal gaps first (highest priority)
-    for (const gap of gapAnalysis.internalGaps) {
-        if (getStopSignal() || totalFilled >= maxTransactionsToFill) break;
-        
-        const filled = await fillGap(
-            history.accountId,
-            history,
-            outputFile,
-            gap,
-            maxTransactionsToFill - totalFilled
-        );
-        totalFilled += filled;
-    }
-    
-    // Save and return - gap to creation/present are handled by main search
-    if (totalFilled > 0) {
-        history.transactions.sort((a, b) => a.block - b.block);
-        saveHistory(outputFile, history);
-    }
-    
-    return totalFilled;
 }
 
 /**
@@ -3059,42 +2532,7 @@ export async function getAccountHistory(options: GetAccountHistoryOptions): Prom
             return history;
         }
 
-        // For V2-only files, skip transaction-based gap analysis (go directly to Phase 2)
-        let gapAnalysis: ReturnType<typeof detectGaps> | null = null;
-
-        if (!isV2Only) {
-            // Sort transactions before analysis
-            history.transactions.sort((a, b) => a.block - b.block);
-
-            // Detect gaps using the gap-detection module
-            gapAnalysis = detectGaps(history.transactions);
-
-            console.log(`\n=== Gap Analysis ===`);
-            console.log(`  Internal gaps: ${gapAnalysis.internalGaps.length}`);
-            console.log(`  Gap to creation: ${gapAnalysis.gapToCreation ? 'yes' : 'no'}`);
-            console.log(`  Gap to present: ${gapAnalysis.gapToPresent ? 'yes' : 'no'}`);
-            console.log(`  History complete: ${gapAnalysis.isComplete}`);
-
-            // -----------------------------------------------------------------------------
-            // PHASE 1: Fill internal gaps (highest priority)
-            // -----------------------------------------------------------------------------
-            if (gapAnalysis.internalGaps.length > 0 && !getStopSignal() && transactionsFound < maxTransactions) {
-                console.log(`\n=== Phase 1: Filling ${gapAnalysis.internalGaps.length} internal gap(s) ===`);
-
-                for (const gap of gapAnalysis.internalGaps) {
-                    if (getStopSignal() || transactionsFound >= maxTransactions) break;
-
-                    const filled = await fillGap(
-                        accountId,
-                        history,
-                        outputFile,
-                        gap,
-                        Math.min(50, maxTransactions - transactionsFound)
-                    );
-                    transactionsFound += filled;
-                }
-            }
-        } else {
+        if (isV2Only) {
             console.log(`\n=== V2 Format - Skipping transaction-based gap analysis ===`);
             console.log(`  (V2 files can only check for new data after lastBlock)`);
         }
@@ -3157,67 +2595,6 @@ export async function getAccountHistory(options: GetAccountHistoryOptions): Prom
             if (currentBlock - updatedLastBlock > WEEKLY_SNAPSHOT_INTERVAL) {
                 console.log(`\n=== Phase 2b: Creating weekly balance snapshots ===`);
                 await createWeeklySnapshots(accountId, history, outputFile, updatedLastBlock + 1, currentBlock);
-            }
-        }
-
-        // -----------------------------------------------------------------------------
-        // PHASE 3: Look for old data (before firstBlock) - "gap to creation"
-        // Skip for V2-only files (no transaction-based gap analysis available)
-        // -----------------------------------------------------------------------------
-        if (!isV2Only && !getStopSignal() && transactionsFound < maxTransactions && direction === 'backward') {
-            const firstBlock = history.metadata.firstBlock || currentBlock;
-
-            // Check if the earliest transaction has non-zero balance before
-            // (indicating there's history before it)
-            const sortedTxs = [...history.transactions].sort((a, b) => a.block - b.block);
-            const earliestTx = sortedTxs.find(tx => !isStakingOnlyEntry(tx));
-
-            // Use gapToCreation or user-specified range
-            const hasGapToCreation = gapAnalysis?.gapToCreation !== null;
-            const searchEndBlock = startBlock || firstBlock - 1;
-            const searchStartBlock = endBlock || Math.max(0, searchEndBlock - 1000000);
-            
-            if (hasGapToCreation || (searchEndBlock > 0 && searchEndBlock > searchStartBlock)) {
-                console.log(`\n=== Phase 3: Looking for old data (blocks ${searchStartBlock} - ${searchEndBlock}) ===`);
-                
-                // Fetch from APIs with block range constraint
-                const oldBlocks = await fetchTransactionBlocksFromAPIs(accountId, {
-                    afterBlock: searchStartBlock > 0 ? searchStartBlock - 1 : undefined,
-                    beforeBlock: searchEndBlock + 1,
-                    direction: 'backward'
-                });
-                
-                if (oldBlocks.length > 0) {
-                    console.log(`  Found ${oldBlocks.length} potential blocks from APIs`);
-                    const apiFound = await processDiscoveredBlocks(
-                        accountId,
-                        history,
-                        outputFile,
-                        oldBlocks,
-                        maxTransactions - transactionsFound
-                    );
-                    transactionsFound += apiFound;
-                }
-                
-                // Binary search for remaining old data
-                if (!getStopSignal() && transactionsFound < maxTransactions) {
-                    // Re-check first block after API processing
-                    history.transactions.sort((a, b) => a.block - b.block);
-                    const newFirstBlock = history.metadata.firstBlock || currentBlock;
-                    
-                    if (newFirstBlock > searchStartBlock) {
-                        const found = await searchForTransactions(
-                            accountId,
-                            history,
-                            outputFile,
-                            searchStartBlock,
-                            newFirstBlock - 1,
-                            'backward',
-                            Math.min(50, maxTransactions - transactionsFound)
-                        );
-                        transactionsFound += found;
-                    }
-                }
             }
         }
     }
@@ -3316,17 +2693,6 @@ export async function getAccountHistory(options: GetAccountHistoryOptions): Prom
         const enriched = await enrichTransactionsWithTransfers(history, outputFile, 50);
         if (enriched > 0) {
             console.log(`\nEnriched ${enriched} transaction(s) with transfer details`);
-        }
-
-        // Re-enrich staking pool balances for entries that have staking pool transfers
-        // but are missing those pools in balance snapshots
-        const stakingEnriched = await reEnrichStakingPoolBalances(accountId, outputFile, 50);
-        if (stakingEnriched > 0) {
-            // Reload history after re-enrichment
-            const updatedHistory = loadExistingHistory(outputFile);
-            if (updatedHistory) {
-                history.transactions = updatedHistory.transactions;
-            }
         }
     }
 
@@ -3738,283 +3104,6 @@ async function searchForTransactions(
 }
 
 /**
- * Re-enrich FT balances for entries that have FT transfers but are missing those tokens in balance snapshots.
- * This fixes entries that were created before FT balance enrichment was implemented.
- *
- * @param accountId - The NEAR account ID
- * @param outputFile - Path to the history JSON file
- * @param maxToEnrich - Maximum number of entries to re-enrich (default: 50)
- * @returns Number of entries re-enriched
- */
-export async function reEnrichFTBalances(
-    accountId: string,
-    outputFile: string,
-    maxToEnrich: number = 50
-): Promise<number> {
-    const history = loadExistingHistory(outputFile);
-
-    if (!history) {
-        console.log(`No history file found for ${accountId}`);
-        return 0;
-    }
-
-    // Find entries that have FT transfers but are missing those tokens in fungibleTokens
-    const entriesToEnrich = history.transactions.filter(tx => {
-        if (!tx.transfers || tx.transfers.length === 0) {
-            return false;
-        }
-
-        // Get FT tokens from transfers
-        const ftTokensInTransfers = new Set(
-            tx.transfers
-                .filter(t => t.type === 'ft' && t.tokenId)
-                .map(t => t.tokenId!)
-        );
-
-        if (ftTokensInTransfers.size === 0) {
-            return false;
-        }
-
-        // Check if any FT token is missing from balanceAfter.fungibleTokens
-        const existingFtTokens = new Set(Object.keys(tx.balanceAfter?.fungibleTokens || {}));
-
-        for (const token of ftTokensInTransfers) {
-            if (!existingFtTokens.has(token)) {
-                return true; // Found a missing token
-            }
-        }
-
-        return false;
-    });
-
-    if (entriesToEnrich.length === 0) {
-        console.log(`[${accountId}] No entries need FT balance re-enrichment`);
-        return 0;
-    }
-
-    console.log(`[${accountId}] Found ${entriesToEnrich.length} entries needing FT balance re-enrichment`);
-
-    let enriched = 0;
-    for (const tx of entriesToEnrich) {
-        if (enriched >= maxToEnrich) {
-            console.log(`[${accountId}] Reached max re-enrichment limit (${maxToEnrich})`);
-            break;
-        }
-
-        if (getStopSignal()) {
-            break;
-        }
-
-        try {
-            // Extract FT tokens from transfers
-            const discoveredTokens = extractTokensFromTransfers(tx.transfers || []);
-
-            if (discoveredTokens.ftTokens.size === 0 && discoveredTokens.intentsTokens.size === 0) {
-                continue;
-            }
-
-            console.log(`[${accountId}] Re-enriching FT balances at block ${tx.block}...`);
-
-            // Create a BalanceChanges object from the TransactionEntry
-            const balanceChange: BalanceChanges = {
-                hasChanges: true,
-                nearChanged: tx.changes?.nearChanged || false,
-                tokensChanged: tx.changes?.tokensChanged || {},
-                intentsChanged: tx.changes?.intentsChanged || {},
-                nearDiff: tx.changes?.nearDiff,
-                startBalance: tx.balanceBefore,
-                endBalance: tx.balanceAfter,
-                block: tx.block
-            };
-
-            // Call the enrichment function
-            await enrichBalancesWithDiscoveredTokens(accountId, tx.block, balanceChange, discoveredTokens);
-
-            // Update the transaction entry with enriched balances
-            tx.balanceBefore = balanceChange.startBalance;
-            tx.balanceAfter = balanceChange.endBalance;
-            tx.changes = {
-                nearChanged: balanceChange.nearChanged,
-                nearDiff: balanceChange.nearDiff,
-                tokensChanged: balanceChange.tokensChanged,
-                intentsChanged: balanceChange.intentsChanged,
-                stakingChanged: tx.changes?.stakingChanged
-            };
-
-            enriched++;
-
-            // Save progress periodically
-            if (enriched % 5 === 0) {
-                history.updatedAt = new Date().toISOString();
-                saveHistory(outputFile, history);
-            }
-        } catch (error: any) {
-            if (error.message.includes('rate limit') || error.message.includes('Operation cancelled')) {
-                console.log(`[${accountId}] Error during FT re-enrichment: ${error.message}`);
-                break;
-            }
-            console.log(`[${accountId}] Warning: Could not re-enrich FT balances at block ${tx.block}: ${error.message}`);
-        }
-    }
-
-    if (enriched > 0) {
-        history.updatedAt = new Date().toISOString();
-        saveHistory(outputFile, history);
-        console.log(`[${accountId}] Re-enriched FT balances for ${enriched} entries`);
-    }
-
-    return enriched;
-}
-
-/**
- * Re-enrich staking pool balances for entries that have staking pool transfers but are missing
- * those pools in balance snapshots. This fixes entries that were created before the staking
- * pool balance enrichment was implemented or fixed.
- *
- * @param accountId - The NEAR account ID
- * @param outputFile - Path to the history JSON file
- * @param maxToEnrich - Maximum number of entries to re-enrich (default: 50)
- * @returns Number of entries re-enriched
- */
-export async function reEnrichStakingPoolBalances(
-    accountId: string,
-    outputFile: string,
-    maxToEnrich: number = 50
-): Promise<number> {
-    const history = loadExistingHistory(outputFile);
-
-    if (!history) {
-        console.log(`No history file found for ${accountId}`);
-        return 0;
-    }
-
-    // Find entries that have staking pool transfers but are missing those pools in stakingPools
-    const entriesToEnrich = history.transactions.filter(tx => {
-        if (!tx.transfers || tx.transfers.length === 0) {
-            return false;
-        }
-
-        // Get staking pools from transfers (regex match OR known from WASM inspection)
-        const knownSet = history.stakingPools ? new Set(history.stakingPools) : null;
-        const stakingPoolsInTransfers = new Set(
-            tx.transfers
-                .filter(t => t.counterparty && (isStakingPool(t.counterparty) || knownSet?.has(t.counterparty)))
-                .map(t => t.counterparty!)
-        );
-
-        if (stakingPoolsInTransfers.size === 0) {
-            return false;
-        }
-
-        // Check if any staking pool is missing from balanceAfter.stakingPools
-        const existingStakingPools = new Set(Object.keys(tx.balanceAfter?.stakingPools || {}));
-
-        for (const pool of stakingPoolsInTransfers) {
-            if (!existingStakingPools.has(pool)) {
-                return true; // Found a missing pool
-            }
-        }
-
-        return false;
-    });
-
-    if (entriesToEnrich.length === 0) {
-        console.log(`[${accountId}] No entries need staking pool balance re-enrichment`);
-        return 0;
-    }
-
-    console.log(`[${accountId}] Found ${entriesToEnrich.length} entries needing staking pool balance re-enrichment`);
-
-    let enriched = 0;
-    for (const tx of entriesToEnrich) {
-        if (enriched >= maxToEnrich) {
-            console.log(`[${accountId}] Reached max staking re-enrichment limit (${maxToEnrich})`);
-            break;
-        }
-
-        if (getStopSignal()) {
-            break;
-        }
-
-        try {
-            console.log(`[${accountId}] Re-enriching staking pool balances at block ${tx.block}...`);
-
-            // Call the enrichment function
-            await enrichWithStakingPoolBalances(accountId, tx, history.stakingPools);
-
-            enriched++;
-
-            // Save progress periodically
-            if (enriched % 5 === 0) {
-                history.updatedAt = new Date().toISOString();
-                saveHistory(outputFile, history);
-            }
-        } catch (error: any) {
-            if (error.message.includes('rate limit') || error.message.includes('Operation cancelled')) {
-                console.log(`[${accountId}] Error during staking re-enrichment: ${error.message}`);
-                break;
-            }
-            console.log(`[${accountId}] Warning: Could not re-enrich staking pool balances at block ${tx.block}: ${error.message}`);
-        }
-    }
-
-    if (enriched > 0) {
-        history.updatedAt = new Date().toISOString();
-        saveHistory(outputFile, history);
-        console.log(`[${accountId}] Re-enriched staking pool balances for ${enriched} entries`);
-    }
-
-    return enriched;
-}
-
-/**
- * Verify an existing history file
- */
-export function verifyHistoryFile(filePath: string): VerificationResults {
-    const history = loadExistingHistory(filePath);
-    
-    if (!history) {
-        return { valid: false, error: 'Could not load history file', totalTransactions: 0, verifiedCount: 0, errorCount: 0, errors: [] };
-    }
-
-    const results: VerificationResults = {
-        valid: true,
-        totalTransactions: history.transactions.length,
-        verifiedCount: 0,
-        errorCount: 0,
-        errors: []
-    };
-
-    // Sort transactions by block and filter out staking-only entries
-    // Staking-only entries don't track NEAR/FT/intents balances, so they shouldn't affect connectivity verification
-    const sortedTransactions = [...history.transactions]
-        .filter(tx => !isStakingOnlyEntry(tx))
-        .sort((a, b) => a.block - b.block);
-
-    for (let i = 1; i < sortedTransactions.length; i++) {
-        const prevTx = sortedTransactions[i - 1];
-        const currTx = sortedTransactions[i];
-
-        if (prevTx && currTx) {
-            const verification = verifyTransactionConnectivity(currTx, prevTx);
-            results.verifiedCount++;
-
-            if (!verification.valid) {
-                results.valid = false;
-                results.errorCount++;
-                results.errors.push({
-                    previousBlock: prevTx.block,
-                    currentBlock: currTx.block,
-                    errors: verification.errors
-                });
-            }
-        }
-    }
-
-    return results;
-}
-
-/**
  * Fetch block timestamp from the blockchain
  * Tries neardata.xyz first, then falls back to standard RPC
  */
@@ -4106,8 +3195,6 @@ function parseArgs(): ParsedArgs {
         maxTransactions: 100,
         startBlock: null,
         endBlock: null,
-        verify: false,
-        fillGapsOnly: false,
         enrich: false,
         stakingOnly: false,
         help: false
@@ -4171,14 +3258,6 @@ function parseArgs(): ParsedArgs {
                     options.endBlock = parseInt(args[++i]!, 10);
                 }
                 break;
-            case '--verify':
-            case '-v':
-                options.verify = true;
-                break;
-            case '--fill-gaps':
-            case '--fill-gaps-only':
-                options.fillGapsOnly = true;
-                break;
             case '--enrich':
                 options.enrich = true;
                 break;
@@ -4217,8 +3296,6 @@ Options:
   -m, --max <number>      Maximum transactions to fetch (default: 100)
   --start-block <number>  Starting block height
   --end-block <number>    Ending block height
-  -v, --verify            Verify an existing history file
-  --fill-gaps-only        Only fill gaps in existing history, don't search for new transactions
   --enrich                Enrich existing history with missing timestamps and transfer details
   --staking               Only collect staking reward entries (no enrichment or new transactions)
   -h, --help              Show this help message
@@ -4238,17 +3315,11 @@ Examples:
   # Fetch last 50 transactions for an account
   node get-account-history.js --account myaccount.near --max 50
 
-  # Continue fetching backward from existing file (fills gaps automatically)
+  # Continue from an existing file (looks for new data after its last block)
   node get-account-history.js --account myaccount.near --output ./history.json
-
-  # Only fill gaps in existing history without searching for new transactions
-  node get-account-history.js --fill-gaps-only --output ./history.json
 
   # Fetch forward from a specific block
   node get-account-history.js -a myaccount.near --direction forward --start-block 100000000
-
-  # Verify an existing history file
-  node get-account-history.js --verify --output ./history.json
 `);
 }
 
@@ -4259,58 +3330,6 @@ async function main(): Promise<void> {
     if (options.help) {
         printHelp();
         process.exit(0);
-    }
-
-    if (options.verify && options.outputFile) {
-        console.log(`Verifying history file: ${options.outputFile}`);
-        const results = verifyHistoryFile(options.outputFile);
-        console.log('\nVerification Results:');
-        console.log(`  Total transactions: ${results.totalTransactions}`);
-        console.log(`  Verified: ${results.verifiedCount}`);
-        console.log(`  Errors: ${results.errorCount}`);
-        
-        if (!results.valid) {
-            console.log('\nErrors found:');
-            results.errors.forEach(err => {
-                console.log(`  Block ${err.previousBlock} -> ${err.currentBlock}:`);
-                err.errors.forEach(e => console.log(`    - ${e.message}`));
-            });
-            process.exit(1);
-        } else {
-            console.log('\nAll transactions verified successfully!');
-            process.exit(0);
-        }
-    }
-
-    if (options.fillGapsOnly && options.outputFile) {
-        console.log(`Filling gaps in history file: ${options.outputFile}`);
-        
-        const history = loadExistingHistory(options.outputFile);
-        if (!history) {
-            console.error('Error: No existing history file found');
-            process.exit(1);
-        }
-        
-        // Handle graceful shutdown
-        process.on('SIGINT', () => {
-            console.log('\nReceived SIGINT, stopping gracefully...');
-            setStopSignal(true);
-        });
-
-        process.on('SIGTERM', () => {
-            console.log('\nReceived SIGTERM, stopping gracefully...');
-            setStopSignal(true);
-        });
-        
-        try {
-            const filled = await fillGaps(history, options.outputFile, options.maxTransactions);
-            console.log(`\n=== Gap filling complete ===`);
-            console.log(`Total gaps filled: ${filled}`);
-            process.exit(0);
-        } catch (error: any) {
-            console.error('Error:', error.message);
-            process.exit(1);
-        }
     }
 
     if (options.enrich && options.outputFile) {

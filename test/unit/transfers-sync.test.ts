@@ -12,7 +12,6 @@ import {
     latestSyncedBlock,
     mergeFtTransferRecords,
     reconcileFtTailBalances,
-    syntheticGapSampler,
     syncFtTransfersForAccount,
     tokenIdToAssetId,
     tokensWithUnexplainedOpening,
@@ -190,25 +189,17 @@ describe('mergeFtTransferRecords', function () {
         assert.equal(result.gaps.length, 0, 'added claim restores continuity');
     });
 
-    it('reconciles a real discontinuity when a sampler is provided (opt-in)', async () => {
+    it('reports a real discontinuity without filling it', async () => {
         const existing: BalanceChangeRecord[] = [];
         const fetched = [
             rec({ token_id: 'tkn.near', block_height: 100, receipt_id: 'A', amount: '10', balance_before: '0', balance_after: '10' }),
             // jump: balance_before 50 != previous balance_after 10 -> missing transfer
             rec({ token_id: 'tkn.near', block_height: 200, receipt_id: 'B', amount: '5', balance_before: '50', balance_after: '55' }),
         ];
-        // Without a sampler, gaps are reported but not filled.
         const noFill = await mergeFtTransferRecords(existing, fetched);
         assert.equal(noFill.gaps.length, 1);
         assert.equal(noFill.filled, 0);
-        // Opt in to the synthetic sampler.
-        const result = await mergeFtTransferRecords(existing, fetched, { sampler: syntheticGapSampler });
-        assert.equal(result.gaps.length, 1);
-        assert.equal(result.filled, 1);
-        const synthetic = result.records.find(r => r.amount === '40');
-        assert.ok(synthetic, 'expected a synthetic reconciling record for the +40 gap');
-        assert.equal(synthetic!.balance_before, '10');
-        assert.equal(synthetic!.balance_after, '50');
+        assert.equal(noFill.records.length, 2, 'no record synthesized for the gap');
     });
 
     it('backfill: adopts a clean API ledger per token, keeps NEAR untouched', async () => {
@@ -259,20 +250,6 @@ describe('mergeFtTransferRecords', function () {
         const result = await mergeFtTransferRecords(existing, fetched, { backfill: true });
         assert.ok(!result.records.some(r => r.receipt_id === 'STALE'), 'no gap -> stale record not re-added');
         assert.equal(result.gaps.length, 0);
-    });
-});
-
-describe('syntheticGapSampler', function () {
-    it('produces a record bridging the known balances', async () => {
-        const out = await syntheticGapSampler({
-            token_id: 't.near', from_block: 100, to_block: 200,
-            expected_balance: '10', actual_balance: '50', diff: '40',
-        });
-        assert.equal(out.length, 1);
-        assert.equal(out[0]!.amount, '40');
-        assert.equal(out[0]!.balance_before, '10');
-        assert.equal(out[0]!.balance_after, '50');
-        assert.equal(out[0]!.block_height, 101);
     });
 });
 

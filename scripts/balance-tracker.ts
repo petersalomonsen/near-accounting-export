@@ -4,7 +4,6 @@
 import {
     viewAccount,
     callViewFunction,
-    getCurrentBlockHeight,
     fetchBlockData,
     fetchNeardataBlock,
     getTransactionStatusWithReceipts,
@@ -2005,69 +2004,4 @@ export async function findBalanceChangingTransaction(
         blockTimestamp: null,
         transfers
     };
-}
-
-/**
- * Find latest balance change with expanding search if needed
- */
-export async function findLatestBalanceChangeWithExpansion(
-    accountId: string,
-    startBlock: number,
-    endBlock: number
-): Promise<BalanceChanges & { searchStart?: number }> {
-    if (getStopSignal()) {
-        throw new Error('Operation cancelled by user');
-    }
-
-    const change = await findLatestBalanceChangingBlock(accountId, startBlock, endBlock);
-
-    if (change.hasChanges) {
-        return { ...change, searchStart: startBlock };
-    }
-
-    let currentStart = startBlock;
-    let currentEnd = startBlock;
-    let searchWindow = endBlock - startBlock;
-    let expansionCount = 0;
-    const maxExpansions = 10;
-
-    while (expansionCount < maxExpansions && currentStart > 0) {
-        if (getStopSignal()) {
-            throw new Error('Operation cancelled by user');
-        }
-
-        searchWindow *= 2;
-        currentStart = Math.max(0, currentEnd - searchWindow);
-
-        console.log(`No changes found in blocks ${startBlock}-${endBlock}, expanding to ${currentStart}-${currentEnd} (expansion ${expansionCount + 1})`);
-
-        const expandedChange = await findLatestBalanceChangingBlock(accountId, currentStart, currentEnd);
-
-        if (expandedChange.hasChanges) {
-            return { ...expandedChange, searchStart: currentStart };
-        }
-
-        expansionCount++;
-        currentEnd = currentStart;
-    }
-
-    return {
-        hasChanges: false,
-        block: startBlock,
-        nearChanged: false,
-        tokensChanged: {},
-        intentsChanged: {}
-    };
-}
-
-/**
- * Get block height estimate at a specific date
- */
-export async function getBlockHeightAtDate(date: Date | string): Promise<number> {
-    const targetDate = typeof date === 'string' ? new Date(date) : date;
-    const now = new Date();
-    const secondsDiff = Math.floor((now.getTime() - targetDate.getTime()) / 1000);
-
-    const currentBlock = await getCurrentBlockHeight();
-    return Math.max(0, currentBlock - secondsDiff);
 }

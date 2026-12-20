@@ -1,9 +1,7 @@
 import assert from 'assert';
 import {
     sanitizeTransaction,
-    sanitizeTransactions,
     hasBinaryDataMarker,
-    getSanitizationStats,
     BINARY_DATA_MARKER,
     MAX_ARGS_SIZE
 } from '../../scripts/transaction-sanitizer.js';
@@ -161,39 +159,6 @@ describe('Transaction Sanitizer', () => {
         });
     });
 
-    describe('sanitizeTransactions', () => {
-        it('should sanitize an array of transactions', () => {
-            const txs = [
-                {
-                    hash: 'tx1',
-                    actions: [{
-                        FunctionCall: {
-                            method_name: 'test',
-                            args: 'D'.repeat(MAX_ARGS_SIZE + 100),
-                            gas: '30000000000000',
-                            deposit: '0'
-                        }
-                    }]
-                },
-                {
-                    hash: 'tx2',
-                    actions: [{
-                        FunctionCall: {
-                            method_name: 'test2',
-                            args: 'small',
-                            gas: '30000000000000',
-                            deposit: '0'
-                        }
-                    }]
-                }
-            ];
-
-            const sanitized = sanitizeTransactions(txs);
-            assert.strictEqual(sanitized[0].actions[0].FunctionCall.args, BINARY_DATA_MARKER);
-            assert.strictEqual(sanitized[1].actions[0].FunctionCall.args, 'small');
-        });
-    });
-
     describe('hasBinaryDataMarker', () => {
         it('should detect BINARY_DATA marker in transaction', () => {
             const tx = {
@@ -217,41 +182,6 @@ describe('Transaction Sanitizer', () => {
             };
 
             assert.strictEqual(hasBinaryDataMarker(tx), false);
-        });
-    });
-
-    describe('getSanitizationStats', () => {
-        it('should calculate correct stats for sanitized transaction', () => {
-            const tx = {
-                actions: [
-                    {
-                        FunctionCall: {
-                            method_name: 'test1',
-                            args: BINARY_DATA_MARKER,
-                            gas: '30000000000000',
-                            deposit: '0'
-                        }
-                    },
-                    {
-                        FunctionCall: {
-                            method_name: 'test2',
-                            args: 'small_args',
-                            gas: '30000000000000',
-                            deposit: '0'
-                        }
-                    }
-                ]
-            };
-
-            const stats = getSanitizationStats(tx);
-            assert.strictEqual(stats.totalActions, 2);
-            assert.strictEqual(stats.sanitizedActions, 1);
-        });
-
-        it('should handle transactions without actions', () => {
-            const stats = getSanitizationStats({ hash: 'test' });
-            assert.strictEqual(stats.totalActions, 0);
-            assert.strictEqual(stats.sanitizedActions, 0);
         });
     });
 });

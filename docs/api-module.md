@@ -162,7 +162,6 @@ The module respects these environment variables:
 ### API Keys
 
 - `NEARBLOCKS_API_KEY` - NearBlocks API key for transaction discovery
-- `INTENTS_EXPLORER_API_KEY` - NEAR Intents Explorer JWT token
 - `PIKESPEAK_API_KEY` - Pikespeak API key
 
 ### Data Directory
