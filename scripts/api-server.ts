@@ -800,6 +800,11 @@ export async function startWorker(config: WorkerConfig = {}): Promise<WorkerHand
                             reconcile = {
                                 probe: (tokenId: string, acct: string, block: number) =>
                                     callViewFunction(tokenId, 'ft_balance_of', { account_id: acct }, block),
+                                // Every intents balance in one call: a token
+                                // whose last transfer was missed leaves no gap,
+                                // only a tail that disagrees with intents.near.
+                                intentsBalances: async (acct: string, tokenIds: string[], block: number) =>
+                                    (await callViewFunction('intents.near', 'mt_batch_balance_of', { account_id: acct, token_ids: tokenIds }, block) as unknown as string[]),
                                 block: head,
                                 timestamp: headTs ? new Date(Math.floor(headTs / 1_000_000)).toISOString() : null,
                                 // Date corrections at the block where the balance

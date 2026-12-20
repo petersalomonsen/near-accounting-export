@@ -332,6 +332,13 @@ export interface ReconcileOptions {
      * Runs only when a discrepancy is first detected, not on reuse cycles
      * (~log2(range) probes per change-point).
      */
+    /**
+     * NEAR Intents balances at `block`, one per token id asked, in that order
+     * (production: one mt_batch_balance_of on intents.near). When provided, an
+     * intents token whose stored tail disagrees has its ledger fetched again —
+     * see intentsTailMismatches.
+     */
+    intentsBalances?: (accountId: string, tokenIds: string[], block: number) => Promise<string[]>;
     locate?: {
         /** Resolve a block's ISO timestamp for the dated record (may return null). */
         timestampOf: (block: number) => Promise<string | null>;
@@ -624,6 +631,60 @@ export function tokensWithUnexplainedOpening(records: BalanceChangeRecord[]): st
         if (!e || r.block_height < e.block_height) earliest.set(r.token_id, r);
     }
     return [...earliest.values()].filter(r => BigInt(r.balance_before) !== 0n).map(r => r.token_id);
+}
+
+/** The id intents.near knows a token by: "nep141:X", whichever form the record uses. */
+function intentsMtTokenId(tokenId: string): string {
+    return tokenId.startsWith('nep245:intents.near:') ? tokenId.slice('nep245:intents.near:'.length) : tokenId;
+}
+
+/** The balance after a token's latest real record, and that record's block. */
+function tailOf(records: BalanceChangeRecord[], token: string): { block: number; balance: string } | null {
+    let latest: BalanceChangeRecord | null = null;
+    for (const r of records) {
+        if (r.token_id !== token || r.reconciled) continue;
+        if (!latest || r.block_height > latest.block_height) latest = r;
+    }
+    return latest ? { block: latest.block_height, balance: latest.balance_after } : null;
+}
+
+/**
+ * NEAR Intents tokens whose last stored balance is not what intents.near holds.
+ *
+ * Gap repair sees a missed transfer only when a later transfer of the same token
+ * starts from a balance that came from nowhere. A missed LAST transfer has
+ * nothing after it. Seen in practice: one execute_intents moved three tokens to
+ * 1Click deposit addresses and the incremental watermark skipped all three. Two
+ * of them moved again later, so their gaps showed and were repaired; the third
+ * never moved again, and its ledger kept the old balance for months while
+ * intents.near said 0.
+ *
+ * Every intents tail is compared with intents.near (one batch call), and the
+ * ones that differ are returned for a ledger re-fetch. `checked` holds, per
+ * token, the "tail>on-chain" pair a re-fetch was already spent on: if the API
+ * ledger cannot reach the chain balance, the token is not fetched again every
+ * cycle — only when the pair changes.
+ */
+export async function intentsTailMismatches(
+    accountId: string,
+    records: BalanceChangeRecord[],
+    opts: { intentsBalances: NonNullable<ReconcileOptions['intentsBalances']>; block: number },
+    checked: Record<string, string>
+): Promise<{ refetch: string[]; onChain: Map<string, string> }> {
+    const tokens = [...new Set(records.filter(r => isIntentsToken(r.token_id) && !r.reconciled).map(r => r.token_id))]
+        .filter(t => tailOf(records, t)!.block < opts.block);
+    const onChain = new Map<string, string>();
+    if (tokens.length === 0) return { refetch: [], onChain };
+
+    const balances = await opts.intentsBalances(accountId, tokens.map(intentsMtTokenId), opts.block);
+    const refetch: string[] = [];
+    tokens.forEach((token, i) => {
+        const chain = BigInt(balances[i] ?? '0').toString();
+        onChain.set(token, chain);
+        const tail = tailOf(records, token)!.balance;
+        if (BigInt(tail) !== BigInt(chain) && checked[token] !== `${tail}>${chain}`) refetch.push(token);
+    });
+    return { refetch, onChain };
 }
 
 export async function fillOwnedGapsFromApi(
@@ -1278,8 +1339,22 @@ export async function syncFtTransfersForAccount(
     // otherwise be fetched again every sync.
     const openingChecked: string[] = data.metadata.openingChecked ?? [];
     const opening = tokensWithUnexplainedOpening(result.records).filter(t => !openingChecked.includes(t));
-    if (result.gaps.length > 0 || opening.length > 0) {
-        const repaired = await fillOwnedGapsFromApi(accountId, result.records, fetchRecords, { alsoTokens: opening });
+    // And an intents token whose last balance is not what intents.near holds:
+    // a missed last transfer leaves no gap behind it (intentsTailMismatches).
+    const intentsChecked: Record<string, string> = data.metadata.intentsTailChecked ?? {};
+    let intentsTail: { refetch: string[]; onChain: Map<string, string> } = { refetch: [], onChain: new Map() };
+    let intentsProbeFailed = false;
+    if (opts.reconcile?.intentsBalances) {
+        try {
+            intentsTail = await intentsTailMismatches(accountId, result.records,
+                { intentsBalances: opts.reconcile.intentsBalances, block: opts.reconcile.block }, intentsChecked);
+        } catch {
+            intentsProbeFailed = true;
+        }
+    }
+    const alsoTokens = [...new Set([...opening, ...intentsTail.refetch])];
+    if (result.gaps.length > 0 || alsoTokens.length > 0) {
+        const repaired = await fillOwnedGapsFromApi(accountId, result.records, fetchRecords, { alsoTokens });
         result = {
             records: repaired.records,
             fetched: result.fetched,
@@ -1289,6 +1364,17 @@ export async function syncFtTransfersForAccount(
     }
     const openingChanged = opening.length > 0;
     if (openingChanged) data.metadata.openingChecked = [...openingChecked, ...opening];
+
+    // Remember the pair each still-differing intents token was re-fetched for,
+    // as it stands AFTER the re-fetch; forget the ones that now agree.
+    const nextIntentsChecked: Record<string, string> = {};
+    for (const [token, chain] of intentsTail.onChain) {
+        const tail = tailOf(result.records, token)?.balance;
+        if (tail !== undefined && BigInt(tail) !== BigInt(chain)) nextIntentsChecked[token] = `${tail}>${chain}`;
+    }
+    const intentsCheckedChanged = !intentsProbeFailed && intentsTail.onChain.size > 0
+        && JSON.stringify(nextIntentsChecked) !== JSON.stringify(intentsChecked);
+    if (intentsCheckedChanged) data.metadata.intentsTailChecked = nextIntentsChecked;
 
     // NEAR gaps, found in the data and fetched one bounded window at a time.
     // Costs nothing when the ledger chains; a request per window when not.
@@ -1329,7 +1415,7 @@ export async function syncFtTransfersForAccount(
         const rec = await reconcileFtTailBalances(accountId, [...result.records, ...oldRecon], opts.reconcile);
         reconciled = rec.reconciled;
         reconcileModified = rec.modified;
-        reconcileProbeFailures = rec.probeFailures;
+        reconcileProbeFailures = intentsProbeFailed ? [...rec.probeFailures, 'intents.near'] : rec.probeFailures;
         reconcileDatingFallbacks = rec.datingFallbacks;
         result = { ...result, records: rec.records };
     }
@@ -1349,7 +1435,8 @@ export async function syncFtTransfersForAccount(
         flipIncomplete ||
         reconcileModified ||
         attemptsChanged ||
-        openingChanged;
+        openingChanged ||
+        intentsCheckedChanged;
 
     if (changed) {
         // Block-range metadata reflects real history only: a reconciliation record
