@@ -135,6 +135,7 @@ interface AccountHistoryV2 {
         nearGapAttempts?: Record<string, { tries: number; nextAfterMs: number }>;
         poolTruthCheckedUpTo?: number;
         openingChecked?: string[];
+        intentsTailChecked?: Record<string, string>;
     };
 }
 
@@ -157,6 +158,7 @@ interface AccountHistory {
         nearGapAttempts?: Record<string, { tries: number; nextAfterMs: number }>;
         poolTruthCheckedUpTo?: number;
         openingChecked?: string[];
+        intentsTailChecked?: Record<string, string>;
     };
 }
 
@@ -249,7 +251,7 @@ interface VerificationResults {
  * Supports both V1 (legacy) and V2 formats
  * V2 is converted to internal working format
  */
-function loadExistingHistory(filePath: string): AccountHistory | null {
+export function loadExistingHistory(filePath: string): AccountHistory | null {
     try {
         if (fs.existsSync(filePath)) {
             const data = fs.readFileSync(filePath, 'utf-8');
@@ -269,6 +271,11 @@ function loadExistingHistory(filePath: string): AccountHistory | null {
                     stakingPools: parsed.stakingPools,
                     discoveredFtContracts: parsed.discoveredFtContracts,
                     metadata: {
+                        // Everything else the file's metadata holds belongs to
+                        // other steps of the cycle (transfers-sync, staking-truth):
+                        // carried through untouched, so saving here does not
+                        // erase what they remember between cycles.
+                        ...parsed.metadata,
                         ftBackfillVersion: parsed.metadata.ftBackfillVersion,
                         firstBlock: parsed.metadata.firstBlock,
                         lastBlock: parsed.metadata.lastBlock,
@@ -288,11 +295,17 @@ function loadExistingHistory(filePath: string): AccountHistory | null {
     return null;
 }
 
+/** The history's metadata as stored in a V2 file: without the in-memory transaction count. */
+function savedMetadata(metadata: AccountHistory['metadata']): Omit<AccountHistory['metadata'], 'totalTransactions'> {
+    const { totalTransactions: _inMemoryOnly, ...stored } = metadata;
+    return stored;
+}
+
 /**
  * Save accounting history to file in V2 format
  * Converts transactions to records and saves as V2
  */
-function saveHistory(filePath: string, history: AccountHistory): void {
+export function saveHistory(filePath: string, history: AccountHistory): void {
     const dir = path.dirname(filePath);
     if (!fs.existsSync(dir)) {
         fs.mkdirSync(dir, { recursive: true });
@@ -326,13 +339,16 @@ function saveHistory(filePath: string, history: AccountHistory): void {
         stakingPools: history.stakingPools,
         discoveredFtContracts: history.discoveredFtContracts,
         metadata: {
+            // Keep what other steps of the cycle remember in the file's metadata
+            // (ftBackfillVersion, nearGapAttempts, openingChecked,
+            // intentsTailChecked, poolTruthCheckedUpTo, ...). Saving only the
+            // fields this module computes erased them every cycle, so "once"
+            // checks and repair backoff ran again on every sync.
+            ...savedMetadata(history.metadata),
             firstBlock,
             lastBlock,
             totalRecords: allRecords.length,
             historyComplete: history.metadata.historyComplete,
-            // Preserve the transfers-sync marker so the balance-tracker's saves
-            // don't wipe it (which would trigger a full re-backfill every cycle).
-            ftBackfillVersion: history.metadata.ftBackfillVersion
         }
     };
 
