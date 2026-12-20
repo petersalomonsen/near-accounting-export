@@ -5,6 +5,7 @@ import os from 'os';
 import path from 'path';
 import {
     fillOwnedGapsFromApi,
+    intentsTailMismatches,
     isFtToken,
     isIntentsToken,
     isTransfersOwned,
@@ -946,5 +947,93 @@ describe('syncFtTransfersForAccount and a NEAR movement stored twice', function 
         await syncFtTransfersForAccount('acct.near', file, { now: '2026-11-12T18:00:00.000Z', fetchRecords: async () => [], debitSampler: null });
         assert.equal(JSON.parse(fs.readFileSync(file, 'utf-8')).records.length, 2);
         fs.rmSync(dir, { recursive: true, force: true });
+    });
+});
+
+// A token's last transfer was skipped by the watermark and the token never moved
+// again: no later record exposes a gap, only intents.near knows the balance is 0.
+describe('syncFtTransfersForAccount — an intents token whose last transfer was missed', function () {
+    const TOKEN = 'nep141:token.example.near';
+    const credit = rec({ token_id: TOKEN, block_height: 1000, receipt_id: 'IN', amount: '500', balance_before: '0', balance_after: '500' });
+    const missedDebit = rec({ token_id: TOKEN, block_height: 2000, receipt_id: 'OUT', tx_hash: 'outtx', counterparty: 'deposit-address', amount: '-500', balance_before: '500', balance_after: '0' });
+    const file = () => ({
+        version: 2,
+        accountId: 'acct.near',
+        records: [
+            rec({ token_id: 'near', block_height: 3000, amount: '0' }),
+            credit,
+        ],
+        metadata: { firstBlock: 1000, lastBlock: 3000, totalRecords: 2, ftBackfillVersion: 6, historyComplete: true },
+    });
+    const writeFile = (content: unknown) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ftsync-intents-tail-'));
+        const f = path.join(dir, 'acct.json');
+        fs.writeFileSync(f, JSON.stringify(content, null, 2));
+        return { dir, f };
+    };
+
+    it('fetches the ledger again when intents.near disagrees, and writes the missed transfer', async () => {
+        const { dir, f } = writeFile(file());
+        const asked: string[][] = [];
+        const result = await syncFtTransfersForAccount('acct.near', f, {
+            now: '2026-01-02T00:00:00.000Z',
+            fetchRecords: async (_acct, options) => options.assetId === `nep245:intents.near:${TOKEN}` ? [credit, missedDebit] : [],
+            reconcile: {
+                probe: async () => { throw new Error('no FT tokens here'); },
+                intentsBalances: async (_acct, ids) => { asked.push(ids); return ids.map(() => '0'); },
+                block: 4000,
+                timestamp: '2026-01-02T00:00:00.000Z',
+            },
+        });
+
+        assert.deepEqual(asked, [[TOKEN]], 'one batch call, by the id intents.near knows');
+        assert.equal(result.changed, true);
+        const written = JSON.parse(fs.readFileSync(f, 'utf-8'));
+        const out = written.records.find((r: any) => r.receipt_id === 'OUT');
+        assert.ok(out, 'the missed outflow is written, with its real transaction');
+        assert.equal(out.counterparty, 'deposit-address');
+        assert.ok(!written.records.some((r: any) => r.reconciled), 'no made-up correction');
+        assert.deepEqual(written.metadata.intentsTailChecked ?? {}, {}, 'nothing left to remember once it agrees');
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('does not fetch again every cycle when the API cannot reach the chain balance', async () => {
+        const { dir, f } = writeFile(file());
+        let fetches = 0;
+        const sync = () => syncFtTransfersForAccount('acct.near', f, {
+            now: '2026-01-02T00:00:00.000Z',
+            fetchRecords: async (_acct, options) => {
+                if (options.assetId) fetches++;
+                return options.assetId ? [credit] : []; // the API does not have the outflow
+            },
+            reconcile: {
+                probe: async () => null,
+                intentsBalances: async (_acct, ids) => ids.map(() => '0'),
+                block: 4000,
+                timestamp: '2026-01-02T00:00:00.000Z',
+            },
+        });
+        await sync();
+        await sync();
+        assert.equal(fetches, 1, 'fetched once for the same tail and chain balance');
+        const written = JSON.parse(fs.readFileSync(f, 'utf-8'));
+        assert.deepEqual(written.metadata.intentsTailChecked, { [TOKEN]: '500>0' });
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+
+    it('asks nothing of intents.near when the account has no intents tokens', async () => {
+        const result = await intentsTailMismatches('acct.near', [rec({ token_id: 'npro.nearmobile.near', block_height: 1, balance_after: '5' })], {
+            intentsBalances: async () => { throw new Error('should not be called'); },
+            block: 10,
+        }, {});
+        assert.deepEqual(result.refetch, []);
+    });
+
+    it('a tail that agrees is not fetched', async () => {
+        const result = await intentsTailMismatches('acct.near', [credit], {
+            intentsBalances: async () => ['500'],
+            block: 4000,
+        }, {});
+        assert.deepEqual(result.refetch, []);
     });
 });
