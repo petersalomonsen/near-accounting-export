@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "clockMs": 1767312000000,
+  "accounts": [
+    "acct.near",
+    "incomplete.near"
+  ],
+  "batchSize": 10,
+  "maxEpochsToCheck": 50,
+  "apiKeysSet": {
+    "FASTNEAR_API_KEY": false,
+    "PIKESPEAK_API_KEY": false,
+    "NEARBLOCKS_API_KEY": false,
+    "INTENTS_EXPLORER_API_KEY": false
+  }
+}

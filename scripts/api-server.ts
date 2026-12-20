@@ -10,22 +10,20 @@ import dotenv from 'dotenv';
 
 dotenv.config();
 
-import { getAccountHistory, reEnrichFTBalances, repairMissingStakingRecordsV2, repairInvalidStakingRewards, repairStakingDepositsWithoutTxHash, repairNullTimestamps } from './get-account-history.js';
+import { repairMissingStakingRecordsV2, repairInvalidStakingRewards, repairStakingDepositsWithoutTxHash, repairNullTimestamps } from './get-account-history.js';
 import { convertJsonToCsv } from './json-to-csv.js';
-import { callViewFunction, getCurrentBlockHeight, getBlockTimestamp } from './rpc.js';
+import { callViewFunction } from './rpc.js';
 import { detectGapsV2 } from './gap-detection.js';
 import { openSyncClock } from './sync-clock.js';
-import { repairPoolRecordsAgainstChain } from './staking-truth.js';
 import { migrateToV2 } from './migrate-to-flat-format.js';
 import { isStakingPool } from './balance-tracker.js';
-import { syncFtTransfersForAccount } from './transfers-sync.js';
-import { syncNearLedgerForAccount } from './near-tx-ledger.js';
+import { runAccountSyncCycle } from './account-cycle.js';
 import { instrumentFetch, snapshotAndReset, formatCounts, runWithRequestAttribution } from './request-metrics.js';
 import type { GapAnalysisV2 } from './gap-detection.js';
 import type { BalanceChangeRecord } from './balance-tracker.js';
 
 // Continuous sync configuration
-const SYNC_CONFIG = {
+export const SYNC_CONFIG = {
     batchSize: parseInt(process.env.BATCH_SIZE || '10', 10),
     cycleDelayMs: parseInt(process.env.CYCLE_DELAY_MS || '60000', 10),  // 1 minute loop check interval
     maxEpochsPerCycle: parseInt(process.env.MAX_EPOCHS_PER_CYCLE || '50', 10),
@@ -761,153 +759,14 @@ export async function startWorker(config: WorkerConfig = {}): Promise<WorkerHand
         const syncPromise = (async () => {
             const { byHost } = await runWithRequestAttribution(async () => {
             try {
-                // ALWAYS search forward FIRST to get latest data (priority: freshness over completeness)
-                console.log(`[${accountId}] Searching forward (checking for new transactions)`);
-                result.forward = true;
-
-                try {
-                    await getAccountHistory({
-                        accountId,
-                        outputFile,
-                        direction: 'forward',
-                        maxTransactions: SYNC_CONFIG.batchSize,
-                        maxEpochsToCheck: SYNC_CONFIG.maxEpochsPerCycle
-                    });
-                } catch (error) {
-                    console.error(`[${accountId}] Forward search failed:`, error);
-                }
-
-                // Authoritative FT + NEAR Intents records from the FastNear
-                // Transfers API. Runs every cycle: it reports each transfer at its
-                // real settlement block with start/end-of-block balances, capturing
-                // multi-hop transfers the block-sampling path misses — FT claims
-                // and intents deposits (see transfers-sync.ts). Incremental after
-                // the latest stored owned block.
-                try {
-                    // Tail reconciliation against live ft_balance_of catches
-                    // non-transfer disposals (burns/redemptions, e.g. stNEAR
-                    // unstake via meta-pool) that leave no ft_transfer and so end
-                    // the ledger at a stale balance. Only for complete accounts:
-                    // incomplete ones are still being backfilled (probing would
-                    // fight the in-progress ledger and waste RPC). One head-block
-                    // lookup per account per cycle; one ft_balance_of per owned FT
-                    // token whose tail differs from chain.
-                    let reconcile;
-                    if (historyComplete) {
-                        try {
-                            const head = await getCurrentBlockHeight();
-                            const headTs = await getBlockTimestamp(head);
-                            reconcile = {
-                                probe: (tokenId: string, acct: string, block: number) =>
-                                    callViewFunction(tokenId, 'ft_balance_of', { account_id: acct }, block),
-                                // Every intents balance in one call: a token
-                                // whose last transfer was missed leaves no gap,
-                                // only a tail that disagrees with intents.near.
-                                intentsBalances: async (acct: string, tokenIds: string[], block: number) =>
-                                    (await callViewFunction('intents.near', 'mt_batch_balance_of', { account_id: acct, token_ids: tokenIds }, block) as unknown as string[]),
-                                block: head,
-                                timestamp: headTs ? new Date(Math.floor(headTs / 1_000_000)).toISOString() : null,
-                                // Date corrections at the block where the balance
-                                // actually moved (bisection over archival
-                                // ft_balance_of — the default RPC endpoint is
-                                // archival) so realizations land on the right day,
-                                // not the detection day. Falls back to head-
-                                // stamping inside the reconciler if archival
-                                // probes fail.
-                                locate: {
-                                    timestampOf: async (block: number) => {
-                                        const ts = await getBlockTimestamp(block);
-                                        return ts ? new Date(Math.floor(ts / 1_000_000)).toISOString() : null;
-                                    },
-                                },
-                            };
-                        } catch (e) {
-                            console.error(`[${accountId}] Reconcile head lookup failed:`, e);
-                        }
-                    }
-                    const txSync = await syncFtTransfersForAccount(accountId, outputFile, { reconcile });
-                    if (txSync.changed) {
-                        console.log(`[${accountId}] Transfers sync: +${txSync.fetched} fetched, ${txSync.gaps.length} gap(s), ${txSync.filled} filled, ${txSync.reconciled} tail-reconciled${txSync.backfilled ? ' (backfill)' : ''}`);
-                    }
-                    // Never let these fail silently: an unprobed tail reads as
-                    // "reconciled" when it wasn't (retries next cycle), and a
-                    // dating fallback books the disposal at detection time.
-                    if (txSync.reconcileProbeFailures.length > 0) {
-                        console.warn(`[${accountId}] Tail probe failed (tail NOT verified, retrying next cycle): ${txSync.reconcileProbeFailures.join(', ')}`);
-                    }
-                    if (txSync.reconcileDatingFallbacks.length > 0) {
-                        console.warn(`[${accountId}] Correction dating failed (head-stamped instead): ${txSync.reconcileDatingFallbacks.join(', ')}`);
-                    }
-                } catch (error) {
-                    console.error(`[${accountId}] Transfers sync failed:`, error);
-                }
-                // Pool records near a principal move, checked against the pool
-                // itself; a sample that reports a transition the pool never
-                // made would be read downstream as staking income.
-                try {
-                    const truth = await repairPoolRecordsAgainstChain(accountId, outputFile);
-                    if (truth.removed.length > 0) {
-                        console.log(`[${accountId}] Pool records vs chain: dropped ${truth.removed.length} of ${truth.checked} checked (${truth.reads} reads): ${truth.removed.map(r => `${r.token_id}@${r.block_height}`).join(', ')}`);
-                    }
-                } catch (error) {
-                    console.error(`[${accountId}] Pool record check failed:`, error);
-                }
-
-                // Skip backward search if shutting down
-                if (continuousSyncShuttingDown) {
-                    return;
-                }
-
-                // For incomplete accounts, rebuild the NEAR ledger from the tx index
-                // (one bounded, on-chain-accurate pass) and mark complete. This both
-                // recovers missing history and STOPS the recurring backward binary
-                // search — the steady-state RPC hotspot.
-                let nowComplete = historyComplete;
-                if (!historyComplete) {
-                    try {
-                        const nearSync = await syncNearLedgerForAccount(accountId, outputFile);
-                        if (nearSync.changed) {
-                            nowComplete = true;
-                            console.log(`[${accountId}] NEAR ledger rebuilt from tx index: ${nearSync.nearRecords} records, ${nearSync.rpcReads} reads — marked complete`);
-                        }
-                    } catch (error) {
-                        console.error(`[${accountId}] NEAR ledger sync failed:`, error);
-                    }
-                }
-
-                // Then do incremental backward search if history is still not complete
-                if (!nowComplete) {
-                    console.log(`[${accountId}] Searching backward (incremental - history incomplete)`);
-                    result.backward = true;
-
-                    try {
-                        await getAccountHistory({
-                            accountId,
-                            outputFile,
-                            direction: 'backward',
-                            maxTransactions: SYNC_CONFIG.batchSize,
-                            maxEpochsToCheck: SYNC_CONFIG.maxEpochsPerCycle
-                        });
-                    } catch (error) {
-                        console.error(`[${accountId}] Backward search failed:`, error);
-                    }
-                }
-
-                // Skip FT re-enrichment if shutting down
-                if (continuousSyncShuttingDown) {
-                    return;
-                }
-
-                // Re-enrich FT balances for entries that have FT transfers but missing FT balance snapshots
-                // This fixes entries created before FT balance enrichment was implemented
-                try {
-                    await reEnrichFTBalances(accountId, outputFile, SYNC_CONFIG.batchSize);
-                } catch (error) {
-                    console.error(`[${accountId}] FT re-enrichment failed:`, error);
-                }
-
-            } catch (error) {
-                console.error(`[${accountId}] Error processing account cycle:`, error);
+                const cycle = await runAccountSyncCycle(accountId, outputFile, {
+                    historyComplete,
+                    batchSize: SYNC_CONFIG.batchSize,
+                    maxEpochsToCheck: SYNC_CONFIG.maxEpochsPerCycle,
+                    isShuttingDown: () => continuousSyncShuttingDown,
+                });
+                result.forward = cycle.forward;
+                result.backward = cycle.backward;
             } finally {
                 // Only remove from runningJobs after ALL phases complete (including staking sync)
                 runningJobs.delete(accountId);

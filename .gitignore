@@ -8,6 +8,10 @@ test/test-output.json
 !package-lock.json
 !tsconfig*.json
 !test-data/*.json
+!test-data/compare-sync/**/*.json
+
+# compare-sync runs on real accounts (private data, never commit)
+compare-data/
 
 # Data exports
 data/
