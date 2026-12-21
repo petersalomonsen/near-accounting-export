@@ -123,4 +123,52 @@ describe('resolveNearDuplicates', function () {
         assert.equal(r.records.length, 2);
         assert.equal(reads.length, 0);
     });
+
+    // A DAO proposal paying out NEAR, stored three ways: a sample eight blocks
+    // early, a row at the transaction's block naming the approving member as
+    // recipient, and the transfers API's real transfer plus its fee. A sponsor
+    // credit in between makes every amount differ.
+    describe('one payout written by several writers with different amounts', function () {
+        // Chain: 20.0 up to 501, +0.01 sponsor at 502, -13.9 payout at 511, -0.1 fee at 513.
+        const balance = (b: number) => (b >= 513 ? 6.01 : b >= 511 ? 6.11 : b >= 502 ? 20.01 : 20.0);
+        const payout = { tx_hash: 'PROPOSALTX', signer_id: null };
+        const rows = () => [
+            rec(400, 19.0, 20.0),                                                              // earlier, confirmed
+            rec(501, 20.0, 6.01),                                                              // early sample, wrong
+            rec(502, 20.0, 20.01, { counterparty: 'sponsor.example.near' }),                   // sponsor credit
+            rec(509, 20.01, 6.01, { ...payout, receipt_id: 'R1', counterparty: 'member.example.near' }), // wrong recipient
+            rec(511, 20.01, 6.11, { ...payout, receipt_id: 'R2', counterparty: 'own.example.near' }),    // real payout
+            rec(513, 6.11, 6.01, { ...payout, receipt_id: 'R3', counterparty: 'dao.example.near' }),     // fee
+        ];
+
+        it('keeps the rows the chain confirms and drops the two it contradicts', async () => {
+            const { sampler } = chain(balance);
+            const r = await resolveNearDuplicates(rows(), sampler);
+            assert.deepEqual(r.records.map(x => x.block_height).sort(), [400, 502, 511, 513]);
+            assert.equal(r.removed, 2);
+            const kept = r.records.find(x => x.block_height === 511)!;
+            assert.equal(kept.counterparty, 'own.example.near', 'the real recipient, not the approving member');
+            const sum = r.records.filter(x => x.block_height > 400).reduce((a, x) => a + BigInt(x.amount), 0n);
+            assert.equal(sum, BigInt(N(6.01)) - BigInt(N(20.0)), 'the rows left add up to the chain');
+        });
+
+        it('drops nothing when that would lose the movement', async () => {
+            // Without the API's rows, the wrong-recipient row is the only record
+            // of the payout: removing it would lose the movement.
+            const { sampler } = chain(balance);
+            const only = rows().filter(x => x.block_height !== 511 && x.block_height !== 513);
+            const r = await resolveNearDuplicates(only, sampler);
+            assert.ok(r.records.some(x => x.block_height === 509), 'the only record of the payout stays');
+        });
+
+        it('drops nothing when the ledger would still have a break there', async () => {
+            // A gas charge the chain puts at another block, next to a refund that
+            // ends at the same balance, with an unrecorded deposit in between:
+            // dropping the charge would only move it into the break.
+            const { sampler } = chain(b => (b >= 302 ? 19.99 : b >= 301 ? 19.69 : 20.0));
+            const records = [rec(100, 19.0, 20.0), rec(300, 20.0, 19.99), rec(302, 19.69, 19.99, { counterparty: 'system' })];
+            const r = await resolveNearDuplicates(records, sampler);
+            assert.equal(r.removed, 0);
+        });
+    });
 });
