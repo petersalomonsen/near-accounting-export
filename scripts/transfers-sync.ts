@@ -1071,6 +1071,16 @@ export async function fillNearGapsFromApi(
  */
 const NEAR_DUPLICATE_SPAN = 2 * RECEIPT_SETTLE_WINDOW;
 
+/** The NEAR balance after the latest real record at or below `block`, or null. */
+function nearBalanceAfter(records: BalanceChangeRecord[], block: number): string | null {
+    let latest: BalanceChangeRecord | null = null;
+    for (const r of records) {
+        if (r.token_id !== 'near' || r.reconciled || r.block_height > block) continue;
+        if (!latest || r.block_height > latest.block_height) latest = r;
+    }
+    return latest ? BigInt(latest.balance_after).toString() : null;
+}
+
 /** Transaction details a kept copy takes from a dropped one when it has none. */
 const NEAR_DUPLICATE_DETAILS = ['tx_hash', 'receipt_id', 'signer_id', 'receiver_id', 'predecessor_id', 'counterparty'] as const;
 
@@ -1140,6 +1150,29 @@ export async function resolveNearDuplicates(
             if (candidates[members[k]!]!.block_height !== candidates[members[0]!]!.block_height) join(members[0]!, members[k]!);
         }
     }
+    // Rows that start from one balance, or end at one balance, a few blocks
+    // apart: one movement written by more than one writer with different
+    // amounts. A DAO proposal paying out NEAR was stored three ways — a sample
+    // eight blocks early, a row at the transaction's block naming the approving
+    // member as recipient, and the API's real transfer plus its fee — and a
+    // sponsor credit in between made every amount differ, so neither rule above
+    // grouped them. The chain decides as for any copy; the drops are applied
+    // only if the ledger chains no worse without them (below).
+    const sameEnd = new Map<string, number[]>();
+    candidates.forEach((r, i) => {
+        for (const key of [`before|${r.balance_before}`, `after|${r.balance_after}`]) {
+            sameEnd.set(key, [...(sameEnd.get(key) ?? []), i]);
+        }
+    });
+    for (const members of sameEnd.values()) {
+        const sorted = [...members].sort((a, b) => candidates[a]!.block_height - candidates[b]!.block_height);
+        for (let k = 1; k < sorted.length; k++) {
+            const [a, b] = [candidates[sorted[k - 1]!]!, candidates[sorted[k]!]!];
+            if (a.block_height !== b.block_height && b.block_height - a.block_height <= NEAR_DUPLICATE_SPAN) {
+                join(sorted[k - 1]!, sorted[k]!);
+            }
+        }
+    }
 
     const groups = new Map<number, number[]>();
     candidates.forEach((_, i) => {
@@ -1173,12 +1206,26 @@ export async function resolveNearDuplicates(
         if (confirmed.length === 0 || confirmed.length === members.length) continue;
 
         const dropped = members.filter(r => !confirmed.includes(r));
+        // The rows the chain contradicts go only if what is left tells the
+        // whole story: the NEAR ledger chains without a break from before the
+        // group to its last block, and ends there at the same balance. A
+        // contradicted row that is the only record of a movement stays, and so
+        // does one whose drop would just move its amount into a break.
+        const current = records.filter(r => !drop.has(r));
+        const without = current.filter(r => !dropped.includes(r));
+        const firstBlock = Math.min(...members.map(r => r.block_height));
+        const lastBlock = Math.max(...members.map(r => r.block_height));
+        if (nearLedgerGaps(without).some(g => g.to_block >= firstBlock && g.from_block <= lastBlock)) continue;
+        if (nearBalanceAfter(without, lastBlock) !== nearBalanceAfter(current, lastBlock)) continue;
         for (const r of dropped) drop.add(r);
         for (const kept of confirmed) {
             const merged: BalanceChangeRecord = { ...kept };
+            // Details travel only between copies of one amount: a row with a
+            // different amount may name someone else entirely.
+            const sameAmount = dropped.filter(r => r.amount === kept.amount);
             for (const field of NEAR_DUPLICATE_DETAILS) {
                 const missing = merged[field] == null || (field === 'counterparty' && merged[field] === 'unknown');
-                const from = dropped.find(r => r[field] != null && !(field === 'counterparty' && r[field] === 'unknown'));
+                const from = sameAmount.find(r => r[field] != null && !(field === 'counterparty' && r[field] === 'unknown'));
                 if (missing && from) (merged as any)[field] = from[field];
             }
             replace.set(kept, merged);
