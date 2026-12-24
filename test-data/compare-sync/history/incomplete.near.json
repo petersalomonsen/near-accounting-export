@@ -1,0 +1,29 @@
+{
+  "version": 2,
+  "accountId": "incomplete.near",
+  "createdAt": "2026-01-01T00:00:00.000Z",
+  "updatedAt": "2026-01-01T00:00:00.000Z",
+  "records": [
+    {
+      "block_height": 100000200,
+      "block_timestamp": "2026-01-01T00:03:20.000Z",
+      "tx_hash": "Fake11111111111111111111111Tincomplete.near2",
+      "tx_block": null,
+      "signer_id": "sender.near",
+      "receiver_id": "token.example.near",
+      "predecessor_id": "sender.near",
+      "token_id": "token.example.near",
+      "receipt_id": "Fake11111111111111111111111Rincomplete.near2",
+      "counterparty": "sender.near",
+      "amount": "500",
+      "balance_before": "0",
+      "balance_after": "500"
+    }
+  ],
+  "metadata": {
+    "firstBlock": 100000200,
+    "lastBlock": 100000200,
+    "totalRecords": 1,
+    "historyComplete": false
+  }
+}

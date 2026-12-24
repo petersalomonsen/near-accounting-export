@@ -1,0 +1,89 @@
+{
+  "accountId": "incomplete.near",
+  "metadata": {
+    "firstBlock": 100000099,
+    "ftBackfillVersion": 6,
+    "historyComplete": true,
+    "lastBlock": 100000449,
+    "poolTruthCheckedUpTo": 100000449,
+    "totalRecords": 5
+  },
+  "records": [
+    {
+      "amount": "10000000000000000000000000",
+      "balance_after": "10000000000000000000000000",
+      "balance_before": "0",
+      "block_height": 100000099,
+      "block_timestamp": "2026-01-01T00:01:39.000Z",
+      "counterparty": null,
+      "predecessor_id": null,
+      "receipt_id": null,
+      "receiver_id": null,
+      "signer_id": null,
+      "token_id": "near",
+      "tx_block": 100000099,
+      "tx_hash": null
+    },
+    {
+      "amount": "-1000000000000000000000000",
+      "balance_after": "9000000000000000000000000",
+      "balance_before": "10000000000000000000000000",
+      "block_height": 100000449,
+      "block_timestamp": "2026-01-01T00:07:29.000Z",
+      "counterparty": null,
+      "predecessor_id": null,
+      "receipt_id": null,
+      "receiver_id": null,
+      "signer_id": null,
+      "token_id": "near",
+      "tx_block": 100000449,
+      "tx_hash": null
+    },
+    {
+      "amount": "42",
+      "balance_after": "42",
+      "balance_before": "0",
+      "block_height": 100000250,
+      "block_timestamp": "2026-01-01T00:04:10.000Z",
+      "counterparty": "sender.near",
+      "predecessor_id": "sender.near",
+      "receipt_id": "Fake11111111111111111111111Rincomplete.near3",
+      "receiver_id": "intents.near",
+      "signer_id": "sender.near",
+      "token_id": "nep141:token.example.near",
+      "tx_block": null,
+      "tx_hash": "Fake11111111111111111111111Tincomplete.near3"
+    },
+    {
+      "amount": "500",
+      "balance_after": "500",
+      "balance_before": "0",
+      "block_height": 100000200,
+      "block_timestamp": "2026-01-01T00:03:20.000Z",
+      "counterparty": "sender.near",
+      "predecessor_id": "sender.near",
+      "receipt_id": "Fake11111111111111111111111Rincomplete.near2",
+      "receiver_id": "token.example.near",
+      "signer_id": "sender.near",
+      "token_id": "token.example.near",
+      "tx_block": null,
+      "tx_hash": "Fake11111111111111111111111Tincomplete.near2"
+    },
+    {
+      "amount": "300",
+      "balance_after": "800",
+      "balance_before": "500",
+      "block_height": 100000400,
+      "block_timestamp": "2026-01-01T00:06:40.000Z",
+      "counterparty": "sender.near",
+      "predecessor_id": "sender.near",
+      "receipt_id": "Fake11111111111111111111111Rincomplete.near4",
+      "receiver_id": "token.example.near",
+      "signer_id": "sender.near",
+      "token_id": "token.example.near",
+      "tx_block": null,
+      "tx_hash": "Fake11111111111111111111111Tincomplete.near4"
+    }
+  ],
+  "version": 2
+}
