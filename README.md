@@ -77,9 +77,6 @@ node dist/scripts/get-account-history.js --account myaccount.near --output ./his
 
 # Fetch forward from a specific block
 node dist/scripts/get-account-history.js -a myaccount.near --direction forward --start-block 100000000
-
-# Verify an existing history file
-node dist/scripts/get-account-history.js --verify --output ./history.json
 ```
 
 ### Docker
@@ -107,11 +104,6 @@ docker run -v $(pwd)/data:/data near-accounting-export \
   --account myaccount.near \
   --output /data/myaccount.json \
   --max 50
-
-# Fill gaps in existing history
-docker run -v $(pwd)/data:/data near-accounting-export \
-  --fill-gaps-only \
-  --output /data/myaccount.json
 ```
 
 **Important**: Always use the `-v` flag to mount a volume. This persists your data outside the container so:
@@ -135,8 +127,6 @@ The script automatically:
 | `-m, --max <number>` | Maximum transactions to fetch | `100` |
 | `--start-block <number>` | Starting block height | Auto-determined |
 | `--end-block <number>` | Ending block height | Current block |
-| `-v, --verify` | Verify an existing history file | `false` |
-| `--fill-gaps-only` | Only fill gaps, don't search for new transactions | `false` |
 | `-h, --help` | Show help message | |
 
 ## Environment Variables
@@ -146,9 +136,6 @@ The script automatically:
 | `NEAR_RPC_ENDPOINT` | RPC endpoint URL | `https://archival-rpc.mainnet.fastnear.com` |
 | `FASTNEAR_API_KEY` | FastNEAR API key for higher rate limits | None |
 | `NEARBLOCKS_API_KEY` | NearBlocks API key for faster transaction discovery | None |
-| `INTENTS_EXPLORER_API_KEY` | NEAR Intents Explorer API JWT token for 1Click Swap transaction discovery | None |
-| `INTENTS_EXPLORER_API_URL` | Custom Intents Explorer API URL | `https://explorer.near-intents.org` |
-| `INTENTS_EXPLORER_DELAY_MS` | Delay between Intents Explorer API calls | `5100` (5.1s rate limit) |
 | `PIKESPEAK_API_KEY` | Pikespeak API key for comprehensive event history | None |
 | `PIKESPEAK_API_URL` | Custom Pikespeak API URL | `https://api.pikespeak.ai` |
 | `PIKESPEAK_DELAY_MS` | Delay between Pikespeak API calls | `100` |
@@ -156,7 +143,6 @@ The script automatically:
 
 **Note:** 
 - When `NEARBLOCKS_API_KEY` is set, the script will first fetch known transaction blocks from the NearBlocks API, which is much faster than binary search.
-- When `INTENTS_EXPLORER_API_KEY` is set, the script will also fetch 1Click Swap transactions from the NEAR Intents Explorer API. This is useful for accounts with intents/swap activity. [Obtain an API key here](https://docs.google.com/forms/d/e/1FAIpQLSdrSrqSkKOMb_a8XhwF0f7N5xZ0Y5CYgyzxiAuoC2g4a2N68g/viewform).
 - When `PIKESPEAK_API_KEY` is set, the script will fetch event history from Pikespeak API which includes NEAR transfers, FT transfers, staking deposits, and DAO events. [Get your API key here](https://pikespeak.ai/myaccount). [API documentation](https://doc.pikespeak.ai/).
 - The script falls back to binary search for any remaining transactions or if APIs are unavailable.
 
@@ -202,55 +188,6 @@ Each record tracks one token (`token_id`) at one block. The `token_id` can be `"
 ```bash
 npm test
 ```
-
-## Gap Analysis
-
-Analyze account history files to detect balance gaps where `balanceBefore` does not match `balanceAfter` of the previous entry:
-
-```bash
-# Analyze gaps in an account history file
-npm run analyze-gaps -- myaccount.near.json
-
-# Or use the compiled script directly
-node dist/scripts/analyze-gaps.js myaccount.near.json
-
-# Using long options
-node dist/scripts/analyze-gaps.js --input myaccount.near.json
-```
-
-The gap analysis tool will:
-- Detect internal gaps between consecutive transactions
-- Detect gaps from account creation (if earliest balance is non-zero)
-- Show detailed mismatch information for each gap
-- Exit with code 0 if no gaps found, code 1 if gaps detected
-
-This is useful for verifying data completeness and identifying missing transactions.
-
-## JSON File Sanitization
-
-Remove large binary data payloads from existing account JSON files to reduce file sizes:
-
-```bash
-# Dry run to see what would be sanitized
-npm run sanitize-json -- --dry-run myaccount.near.json
-
-# Create a sanitized copy (myaccount.near.sanitized.json)
-npm run sanitize-json -- myaccount.near.json
-
-# Sanitize in place (overwrites original file)
-npm run sanitize-json -- --in-place myaccount.near.json
-
-# Sanitize multiple files
-npm run sanitize-json -- --in-place *.near.json
-```
-
-The sanitizer:
-- Replaces binary data in transaction args with `"BINARY_DATA"` marker
-- Preserves JSON-decodable args (contract call parameters)
-- Can reduce file sizes by 90%+ for files with large binary payloads
-- Automatically applied to new data collection
-
-**Note**: Going forward, newly collected transaction data will be automatically sanitized to prevent large binary payloads from being stored.
 
 ## CSV Export
 

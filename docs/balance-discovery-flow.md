@@ -148,7 +148,6 @@ APIs can provide hints about which blocks to check, making discovery faster:
 
 ```
 Query NearBlocks API → list of blocks with transactions
-Query Intents Explorer API → list of blocks with intent transfers
 Query Pikespeak API → list of blocks with FT/staking events
     ↓
 Use these as "hints" - blocks to prioritize checking

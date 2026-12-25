@@ -27,7 +27,6 @@ import { rpcBalanceAt } from './rpc-gap-sampler.js';
 import { getBlockTimestamp } from './rpc.js';
 import {
     getAccountTransferRecords,
-    type GapSampler,
     type GetAllTransfersOptions,
 } from './fastnear-transfers-api.js';
 
@@ -94,31 +93,6 @@ function isSynthetic(r: BalanceChangeRecord): boolean {
     return r.block_timestamp == null && r.receipt_id == null && r.tx_hash == null;
 }
 
-/**
- * Default gap reconciler. The transfers API balances already tell us the true
- * balance on both sides of a discontinuity, so we synthesize a single record
- * that reconnects them (amount = the diff). No RPC sampling required; a richer
- * sampler can be injected if deeper reconstruction is ever needed.
- */
-export const syntheticGapSampler: GapSampler = async (gap: TokenGap) => {
-    const block = gap.from_block + 1 < gap.to_block ? gap.from_block + 1 : gap.to_block;
-    return [{
-        block_height: block,
-        block_timestamp: null,
-        tx_hash: null,
-        tx_block: null,
-        signer_id: null,
-        receiver_id: null,
-        predecessor_id: null,
-        token_id: gap.token_id,
-        receipt_id: null,
-        counterparty: null,
-        amount: gap.diff,
-        balance_before: gap.expected_balance,
-        balance_after: gap.actual_balance,
-    }];
-};
-
 export interface MergeOptions {
     /**
      * Backfill mode: the `fetched` set is the FULL history, so decide per token
@@ -130,12 +104,6 @@ export interface MergeOptions {
      * incremental (additive, existing-wins).
      */
     backfill?: boolean;
-    /**
-     * Optional gap reconciler. If provided, per-token balance discontinuities are
-     * filled by this sampler. Off by default — production does not synthesize
-     * records (see syntheticGapSampler, kept for experiments/tests).
-     */
-    sampler?: GapSampler;
 }
 
 export interface MergeResult {
@@ -145,7 +113,7 @@ export interface MergeResult {
     fetched: number;
     /** Discontinuities detected after merging. */
     gaps: TokenGap[];
-    /** Records contributed by the sampler to close gaps. */
+    /** Records added to close gaps (always 0 from the merge itself; the repair steps of the sync add to it). */
     filled: number;
 }
 
@@ -240,12 +208,10 @@ export async function mergeFtTransferRecords(
     fetched: BalanceChangeRecord[],
     opts: MergeOptions = {}
 ): Promise<MergeResult> {
-    // Gap reconciliation is opt-in. By default we do NOT synthesize records:
-    // the per-token backfill already keeps each token on a single coherent
-    // source, and synthetic records (no tx/receipt/timestamp) are low value and
-    // caused downstream issues (null block_timestamp). Pass opts.sampler to
-    // re-enable, e.g. for experiments.
-    const sampler = opts.sampler;
+    // Gaps are reported, not filled with synthesized records: the per-token
+    // backfill already keeps each token on a single coherent source, and
+    // synthetic records (no tx/receipt/timestamp) are low value and caused
+    // downstream issues (null block_timestamp).
 
     const ownedFetched = fetched.filter(r => isTransfersOwned(r.token_id));
     // Drop previously-synthesized records (null timestamp marker) so a re-backfill
@@ -287,22 +253,9 @@ export async function mergeFtTransferRecords(
     }
 
     const gaps = detectTokenGaps(merged);
-    let filled = 0;
-    if (gaps.length > 0 && sampler) {
-        const byKey = new Map<string, BalanceChangeRecord>();
-        for (const r of merged) byKey.set(ftKey(r), r);
-        for (const gap of gaps) {
-            const recovered = await sampler(gap);
-            for (const r of recovered) {
-                byKey.set(ftKey(r), r);
-                filled++;
-            }
-        }
-        merged = [...byKey.values()];
-    }
 
     const records = [...nonOwned, ...merged].sort((a, b) => b.block_height - a.block_height);
-    return { records, fetched: ownedFetched.length, gaps, filled };
+    return { records, fetched: ownedFetched.length, gaps, filled: 0 };
 }
 
 /**

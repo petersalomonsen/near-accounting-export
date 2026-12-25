@@ -6,7 +6,7 @@
  * (compare-sync.ts) run exactly the same steps.
  */
 
-import { getAccountHistory, reEnrichFTBalances } from './get-account-history.js';
+import { getAccountHistory } from './get-account-history.js';
 import { callViewFunction, getCurrentBlockHeight, getBlockTimestamp } from './rpc.js';
 import { repairPoolRecordsAgainstChain } from './staking-truth.js';
 import { syncFtTransfersForAccount } from './transfers-sync.js';
@@ -170,19 +170,6 @@ export async function runAccountSyncCycle(
             } catch (error) {
                 console.error(`[${accountId}] Backward search failed:`, error);
             }
-        }
-
-        // Skip FT re-enrichment if shutting down
-        if (isShuttingDown()) {
-            return result;
-        }
-
-        // Re-enrich FT balances for entries that have FT transfers but missing FT balance snapshots
-        // This fixes entries created before FT balance enrichment was implemented
-        try {
-            await reEnrichFTBalances(accountId, outputFile, batchSize);
-        } catch (error) {
-            console.error(`[${accountId}] FT re-enrichment failed:`, error);
         }
     } catch (error) {
         console.error(`[${accountId}] Error processing account cycle:`, error);

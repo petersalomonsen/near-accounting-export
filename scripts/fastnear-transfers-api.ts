@@ -27,7 +27,7 @@
 // Intents internal multi-tokens (NEP-245 on intents.near) and staking-pool
 // balances are NOT covered here and keep their existing discovery paths.
 
-import { detectTokenGaps, type BalanceChangeRecord, type TokenGap } from './balance-tracker.js';
+import type { BalanceChangeRecord } from './balance-tracker.js';
 
 const FASTNEAR_TRANSFERS_API_BASE =
     process.env.FASTNEAR_TRANSFERS_API_URL || 'https://transfers.main.fastnear.com';
@@ -311,53 +311,3 @@ export async function getAccountTransferRecords(
     return transfers.map(mapTransferToRecord);
 }
 
-/**
- * Fills a single continuity gap by sampling the chain directly. Given the
- * token, the block where the last good balance was known (`fromBlock`) and the
- * block where the balance no longer matches (`toBlock`), it must return any
- * BalanceChangeRecords needed to reconnect balance_after(from) to
- * balance_before(to). Returning [] means "could not reconstruct" (the gap is
- * left for a later cycle / logged).
- */
-export type GapSampler = (gap: TokenGap) => Promise<BalanceChangeRecord[]>;
-
-export interface ReconcileResult {
-    /** Original records plus any records produced by the sampler. */
-    records: BalanceChangeRecord[];
-    /** Discontinuities detected in the transfers-derived records. */
-    gaps: TokenGap[];
-    /** Records contributed by the sampler to close gaps. */
-    filled: BalanceChangeRecord[];
-}
-
-/**
- * Reconcile transfers-derived records against per-token balance continuity.
- *
- * The transfers API is the primary source; this is the safety net the user
- * asked for: where balance_after of one record does not equal balance_before of
- * the next (for the same token), a transfer was missed and we fall back to
- * balance *sampling* — but ONLY for those specific block ranges, never as the
- * default path.
- *
- * The actual sampling is injected (`sampler`) so this module stays free of the
- * heavy RPC/neardata machinery; the worker passes a sampler backed by the
- * existing getBalanceChangesAtBlock / findBalanceChangingTransaction code.
- */
-export async function reconcileTransferGaps(
-    records: BalanceChangeRecord[],
-    sampler: GapSampler
-): Promise<ReconcileResult> {
-    const gaps = detectTokenGaps(records);
-    if (gaps.length === 0) {
-        return { records, gaps, filled: [] };
-    }
-
-    const filled: BalanceChangeRecord[] = [];
-    for (const gap of gaps) {
-        const recovered = await sampler(gap);
-        filled.push(...recovered);
-    }
-
-    const merged = [...records, ...filled].sort((a, b) => b.block_height - a.block_height);
-    return { records: merged, gaps, filled };
-}

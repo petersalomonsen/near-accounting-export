@@ -3,7 +3,6 @@ import assert from 'assert';
 import {
     assetIdToTokenId,
     mapTransferToRecord,
-    reconcileTransferGaps,
     type FastNearTransfer,
 } from '../../scripts/fastnear-transfers-api.js';
 import type { BalanceChangeRecord } from '../../scripts/balance-tracker.js';
@@ -86,64 +85,6 @@ describe('mapTransferToRecord', function () {
         assert.equal(record.signer_id, 'petersalomonsen.near');
         assert.equal(record.receiver_id, 'npro.nearmobile.near');
         assert.equal(record.predecessor_id, 'distribution.nearmobile.near');
-    });
-
-    it('reconciles a continuous chain without invoking the sampler', async () => {
-        const claim = mapTransferToRecord(MAY31_CLAIM);
-        const deposit = mapTransferToRecord({
-            ...MAY31_CLAIM,
-            block_height: '200679927',
-            amount: '-16311238469076383501666531',
-            method_name: 'ft_transfer_call',
-            other_account_id: 'intents.near',
-            start_of_block_balance: '16311238469076383501666531',
-            end_of_block_balance: '0',
-        });
-
-        let sampled = false;
-        const result = await reconcileTransferGaps([claim, deposit], async () => {
-            sampled = true;
-            return [];
-        });
-
-        assert.equal(sampled, false, 'continuous records must not trigger sampling');
-        assert.deepEqual(result.gaps, []);
-        assert.equal(result.filled.length, 0);
-    });
-
-    it('falls back to the sampler for a real discontinuity and merges the result', async () => {
-        // balance_after of the first record (0) != balance_before of the second
-        // (50): a transfer is missing between blocks 100 and 200.
-        const before: BalanceChangeRecord = {
-            block_height: 100,
-            block_timestamp: null,
-            tx_hash: null,
-            tx_block: null,
-            signer_id: null,
-            receiver_id: null,
-            predecessor_id: null,
-            token_id: 'token.near',
-            receipt_id: null,
-            counterparty: null,
-            amount: '0',
-            balance_before: '0',
-            balance_after: '0',
-        };
-        const after: BalanceChangeRecord = { ...before, block_height: 200, balance_before: '50', balance_after: '50' };
-
-        const recovered: BalanceChangeRecord = { ...before, block_height: 150, amount: '50', balance_before: '0', balance_after: '50' };
-
-        const result = await reconcileTransferGaps([before, after], async (gap) => {
-            assert.equal(gap.token_id, 'token.near');
-            assert.equal(gap.from_block, 100);
-            assert.equal(gap.to_block, 200);
-            return [recovered];
-        });
-
-        assert.equal(result.gaps.length, 1);
-        assert.equal(result.filled.length, 1);
-        // Merged + sorted newest-first.
-        assert.deepEqual(result.records.map(r => r.block_height), [200, 150, 100]);
     });
 
     it('preserves the sign for outgoing transfers', () => {
