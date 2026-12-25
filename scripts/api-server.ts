@@ -420,7 +420,10 @@ async function repairStakingBalanceBefore(
         const actualBalanceBefore = await queryStakingBalanceAtBlock(
             accountId, record.token_id, record.block_height - 1
         );
-        if (actualBalanceBefore === null) continue;
+        // 0 on chain means the record was right: a first stake into a pool
+        // starts from nothing. Counting it as a fix rewrote the file and
+        // reported the same "changes" on every restart.
+        if (actualBalanceBefore === null || actualBalanceBefore === record.balance_before) continue;
 
         const oldBalanceBefore = record.balance_before;
         record.balance_before = actualBalanceBefore;
